@@ -165,7 +165,7 @@ class TransferPanel(tk.Frame):
 
     # Finished -----------------------------------------------------------------------------------------
 
-    def finish(self, title, summary, *, failures=0, ok=True, can_eject=True):
+    def finish(self, title, summary, *, failures=0, ok=True, can_eject=True, failures_text=None):
         """The outcome, which stays until 完成 is pressed. failures is how many files could not go in."""
         self.state = "finished"
         self.bar.stop()
@@ -173,7 +173,7 @@ class TransferPanel(tk.Frame):
         self.title.configure(text=("✓ " if ok else "") + title, fg=theme.OK_TEXT if ok else theme.WARN_TEXT)
         self.detail.configure(text=summary, wraplength=max(self.px(300), self.winfo_width() - self.px(220)))
         if failures:
-            self.failures.configure(text=tr("查看 {failures} 项未能传入的文件及原因", failures=failures))
+            self.failures.configure(text=failures_text or tr("查看 {failures} 项未能传入的文件及原因", failures=failures))
             self.failures.grid(row=2, column=0, sticky="w", pady=self.px(6, 0))
         else:
             self.failures.grid_remove()

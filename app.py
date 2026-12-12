@@ -22,6 +22,7 @@ from audio_convert import DEFAULT_LOSSLESS_MODE, LABELS, LOSSLESS_MODES
 from cover_dialog import BatchCoverDialog, CoverSearchDialog
 from coverflow import CoverFlow
 from device_identity import describe
+import device_backup
 import diagnostics
 import i18n
 import space
@@ -183,6 +184,9 @@ class App(RatingMixin):
         confirmed = saved.get("confirmed_unverified")
         confirmed_unverified = set(x for x in confirmed if isinstance(x, str)) if isinstance(confirmed, list) else set()
         temp_dir = saved.get("temp_dir") if isinstance(saved.get("temp_dir"), str) else ""
+        self.backup_folder = saved.get("backup_folder") if isinstance(saved.get("backup_folder"), str) else ""
+        self.backup_layout = (saved.get("backup_layout") if saved.get("backup_layout") in device_backup.LAYOUTS
+                              else device_backup.DEFAULT_LAYOUT)
         if temp_dir:
             try:
                 space.apply_temp_folder(temp_dir)
@@ -562,7 +566,7 @@ class App(RatingMixin):
     def _commit_ratings(self, dev, report, ratings):
         transfer(dev, [], BACKUPS, report, ratings=ratings)
 
-    def _work(self, status, function, done, *, panel_title=None, on_error=None):
+    def _work(self, status, function, done, *, panel_title=None, on_error=None, panel_error_title=None):
         """Run function(report) in the background and done(result) on the interface thread.
 
         With panel_title the transfer panel opens and follows the work instead of the small bar in the footer.
@@ -574,6 +578,8 @@ class App(RatingMixin):
         self.busy = True
         self.status.set(status)
         self._buttons()
+        self._panel_error_title = panel_error_title
+        self._backup_failures = None  # set again by a backup's own result; a later send shows its own list
         if panel_title:
             self.transfer_panel.start(panel_title)
         else:
@@ -675,7 +681,8 @@ class App(RatingMixin):
                                 on_error()
                             self.status.set(tr("操作未完成，请查看提示。"))
                             if self.transfer_panel.running:
-                                self.transfer_panel.finish(tr("传输未完成"), data, ok=False)
+                                self.transfer_panel.finish(getattr(self, "_panel_error_title", None) or tr("传输未完成"),
+                                                           data, ok=False)
                             self._show_error("ClassicDrop", data)
             except Empty:
                 pass
@@ -995,6 +1002,7 @@ class App(RatingMixin):
                                 "subtitle_font": self.subtitle_font, "subtitle_size": self.subtitle_size,
                                 "video_fit": self.video_fit, "temp_dir": self.temp_dir,
                                 "language": self.language,
+                                "backup_folder": self.backup_folder, "backup_layout": self.backup_layout,
                                 "confirmed_unverified": sorted(self.confirmed_unverified)}),
                     encoding="utf8")
             except OSError:
@@ -2204,8 +2212,70 @@ class App(RatingMixin):
             cancel.set()
 
     def _show_transfer_failures(self):
+        backup_failed = getattr(self, "_backup_failures", None)
+        if backup_failed:
+            self._show_backup_failures(backup_failed)
+            return
         failed, succeeded = getattr(self, "_transfer_failures", ((), 0))
         self._show_partial_failures(failed, succeeded=succeeded)
+
+    def backup_contents(self):
+        """工具与备份 → 备份 iPod 内容到电脑…: copy the iPod's media to a computer folder. Read-only iPods too."""
+        dev = self.device
+        if self.busy or not dev:
+            return
+
+        def start(folder, layout):
+            self.backup_folder, self.backup_layout = folder, layout
+            self._remember()
+            cancel = self._transfer_cancel = Event()
+            self._backup_failures = None
+
+            def run(report):
+                try:
+                    return device_backup.backup_device(dev, folder, layout=layout, report=report,
+                                                       cancelled=cancel.is_set)
+                except Cancelled:
+                    return None
+
+            def done(result):
+                if result is None:
+                    message = tr("已取消备份。已复制的内容会保留，下次备份到同一文件夹时从这里继续。")
+                    self.status.set(message)
+                    self.transfer_panel.finish(tr("已取消"), message, ok=False)
+                    return
+                parts = [tr("新复制 {n} 项", n=result.copied)]
+                if result.updated:
+                    parts.append(tr("更新 {n} 项", n=result.updated))
+                if result.skipped:
+                    parts.append(tr("{n} 项已是最新", n=result.skipped))
+                if result.playlists:
+                    parts.append(tr("歌单 {n} 个", n=result.playlists))
+                message = tr("已备份到 {folder}：{parts}。", folder=result.folder, parts=tr("，").join(parts))
+                if result.untagged:
+                    message += tr(" 其中 {n} 项的格式无法写入歌曲信息，已按 iPod 上的原样保存。", n=result.untagged)
+                self._backup_failures = list(result.failed)
+                self.status.set(message)
+                self.transfer_panel.finish(
+                    tr("备份完成") if not result.failed else tr("备份完成，部分内容未能备份"), message,
+                    failures=len(result.failed), ok=not result.failed,
+                    failures_text=tr("查看 {n} 项未能备份的内容及原因", n=len(result.failed)))
+
+            self._work(tr("正在备份 iPod 内容…"), run, done, panel_title=tr("正在备份到电脑"),
+                       panel_error_title=tr("备份未完成"))
+
+        dialogs.open_backup_dialog(self.window, self.px, device_name=dev.library.snapshot.device_name or "iPod",
+                                   folder=self.backup_folder, layout=self.backup_layout,
+                                   layouts=device_backup.LAYOUTS, on_start=start)
+
+    def _show_backup_failures(self, failed):
+        max_shown = 8
+        lines = [tr("· {name}：{value}", name=name, value=reason.splitlines()[0]) for name, reason in failed[:max_shown]]
+        if len(failed) > max_shown:
+            lines.append(tr("…其余 {value} 项原因已记入运行日志，点右下角「反馈」可查看。", value=len(failed) - max_shown))
+        messagebox.showwarning(tr("部分内容未能备份"),
+                               tr("以下 {n} 项没有备份，其余内容已复制到电脑：\n\n{body}", n=len(failed), body="\n".join(lines)),
+                               parent=self.window)
 
     def _eject_after_transfer(self):
         self.transfer_panel.hide()
@@ -2783,6 +2853,9 @@ class App(RatingMixin):
         menu.add_command(label=tr("在线补齐缺失封面…"), command=self.fetch_missing_device_covers, state=cover_state)
         menu.add_command(label=tr("整理机内歌词…"), command=self.organize_lyrics, state=lyrics_state)
         menu.add_separator()
+        has_media = bool(dev and any(map(is_managed_media, dev.library.snapshot.tracks)))
+        menu.add_command(label=tr("备份 iPod 内容到电脑…"), command=self.backup_contents,
+                         state="normal" if has_media and not self.busy else "disabled")
         menu.add_command(label=tr("打开电脑上的曲库索引备份"), state="normal" if BACKUPS.is_dir() else "disabled",
                          command=lambda: system.open_folder(BACKUPS))
         menu.add_command(label=tr("清理旧曲库备份…"), state="normal" if BACKUPS.is_dir() and not self.busy else "disabled",

@@ -345,3 +345,65 @@ def open_support_dialog(parent, px, *, qr_path, on_close):
     dialog.grab_set()
     theme.title_bar(dialog)
     return dialog
+
+
+def open_backup_dialog(parent, px, *, device_name, folder, layout, layouts, on_start):
+    """Choose the computer folder and the folder layout for 备份 iPod 内容到电脑; on_start(folder, layout)."""
+    dialog = tk.Toplevel(parent)
+    dialog.title(tr("备份 iPod 内容到电脑"))
+    dialog.configure(bg=theme.SURFACE)
+    dialog.resizable(False, False)
+    dialog.transient(parent)
+    dialog.grab_set()
+    parent.after(60, theme.title_bar, dialog)
+    frame = tk.Frame(dialog, bg=theme.SURFACE, padx=px(22), pady=px(18))
+    frame.pack(fill="both", expand=True)
+    tk.Label(frame, text=tr("把「{name}」上的音乐、视频、播客和有声书复制到电脑，歌单另存为 .m3u8。", name=device_name),
+             bg=theme.SURFACE, fg=theme.NAVY, font=(theme.FONT, 10), justify="left",
+             wraplength=px(460)).pack(anchor="w")
+    tk.Label(frame, text=tr("复制的文件会写入 iPod 上显示的歌名、歌手、专辑等信息，iPod 本身不会改动。再次备份到同一文件夹时，只复制新增或改动的内容，电脑上已有的文件不会被删除。"),
+             bg=theme.SURFACE, fg=theme.MUTED, font=(theme.FONT, 9), justify="left",
+             wraplength=px(460)).pack(anchor="w", pady=px(6, 0))
+
+    ttk.Label(frame, text=tr("备份到")).pack(anchor="w", pady=px(14, 4))
+    row = ttk.Frame(frame)
+    row.pack(fill="x")
+    chosen = tk.StringVar(dialog, folder or "")
+    entry = ttk.Entry(row, textvariable=chosen, width=48, state="readonly")
+    entry.pack(side="left", fill="x", expand=True)
+
+    def choose():
+        picked = filedialog.askdirectory(parent=dialog, title=tr("选择备份文件夹"), initialdir=chosen.get() or None)
+        if picked:
+            chosen.set(picked)
+            start_button.state(["!disabled"])
+
+    ttk.Button(row, text=tr("选择…"), command=choose).pack(side="left", padx=px(8, 0))
+
+    ttk.Label(frame, text=tr("文件夹结构")).pack(anchor="w", pady=px(14, 4))
+    picked_layout = tk.StringVar(dialog, layout if layout in layouts else next(iter(layouts)))
+    examples = {"tree": tr("例如：音乐/艺术家/专辑/01 歌名.m4a"), "flat": tr("例如：音乐/艺术家 - 歌名.m4a")}
+    for key, label in layouts.items():
+        ttk.Radiobutton(frame, text=tr(label), value=key, variable=picked_layout).pack(anchor="w")
+        tk.Label(frame, text=examples.get(key, ""), bg=theme.SURFACE, fg=theme.MUTED,
+                 font=(theme.FONT, 9)).pack(anchor="w", padx=px(24, 0), pady=px(0, 4))
+
+    buttons = tk.Frame(frame, bg=theme.SURFACE)
+    buttons.pack(fill="x", pady=px(16, 0))
+
+    def start(*_):
+        if not chosen.get():
+            choose()
+            return
+        dialog.destroy()
+        on_start(chosen.get(), picked_layout.get())
+
+    start_button = ttk.Button(buttons, text=tr("开始备份"), style="Accent.TButton", command=start)
+    start_button.pack(side="right")
+    ttk.Button(buttons, text=tr("取消"), command=dialog.destroy).pack(side="right", padx=px(0, 8))
+    if not chosen.get():
+        start_button.state(["disabled"])
+    dialog.bind("<Return>", start)
+    dialog.bind("<Escape>", lambda _: dialog.destroy())
+    center_dialog(parent, dialog)
+    return dialog

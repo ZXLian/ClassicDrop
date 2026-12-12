@@ -48,6 +48,7 @@ class Catalog(unittest.TestCase):
                   "import_dialog": ["MODE_NAMES", "MEDIA_KIND_NAMES", "AUDIO_TYPES", "VIDEO_TYPES", "ALL_MEDIA_TYPES"],
                   "library": ["WRITE_PHASE_TEXT"], "lyrics": ["LYRICS_MODES", "LYRICS_FILETYPES"],
                   "music_import": ["DRM_AUDIO_MESSAGE"], "native_covers": ["COVER_MODES"],
+                  "device_backup": ["LAYOUTS", "CATEGORY_FOLDERS"],
                   "native_photos": ["PHOTO_FILETYPES"], "online_covers": ["COVER_REGIONS"],
                   "podcast_dialog": ["SOURCES"], "progress": ["BATCH_PREFIX"], "dialogs": ["SUPPORT_TIERS"],
                   "theme": ["THEMES"],
