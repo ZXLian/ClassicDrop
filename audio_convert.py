@@ -661,6 +661,14 @@ def _ffmpeg(arguments, timeout=900):
     return process.stdout.strip()
 
 
+# MP4 AAC and ALAC each carry one 5.0 and one 5.1 layout, whose surround pair FFmpeg reads back as BL/BR. A source
+# that labels that pair SL/SR is relabelled to it sample for sample, not remixed, so the layout check can hold.
+_SURROUND_RELABEL = {
+    "5.0(side)": ("FL-FL|FR-FR|FC-FC|SL-BL|SR-BR", "5.0"),
+    "5.1(side)": ("FL-FL|FR-FR|FC-FC|LFE-LFE|SL-BL|SR-BR", "5.1"),
+}
+
+
 def _decoded_layout(path, input_args=()):
     """Read the first decoded frame using bundled FFmpeg; no ffprobe is required."""
     try:
@@ -825,12 +833,15 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
              if mode == "aac" else ["-c:a", "alac", "-sample_fmt", "s16p" if bits == 16 else "s32p",
                                     "-bits_per_raw_sample", str(bits)])
     decoder = ["-c:a", info.pcm_decoder] if hasattr(info, "pcm_decoder") else []
-    # Bound the stereo mix before encoding multichannel DSD, including the floating-point AAC path.
+    # Bound the stereo mix of every multichannel source. FFmpeg already scales a mix into integer samples (ALAC),
+    # but not into floating point, which AAC, qaac and afconvert are fed, so a loud 5.1 mix clipped there.
     downmix_expr = (f"aresample={rate}:ochl=stereo:rematrix_maxval=1"
-                    if suffix in DSD_FILES and info.channels > 2 and not keep_layout else "")
+                    if info.channels > 2 and not keep_layout else "")
     source_layout = _decoded_layout(source, decoder) if keep_layout else None
     if source_layout and (source_layout[0] != channels or "channels" in source_layout[1].lower()):
         raise ValueError(tr("无法确认音频的声道布局。"))
+    relabel = _SURROUND_RELABEL.get(source_layout[1]) if source_layout else None
+    expected_layout = (channels, relabel[1]) if relabel else source_layout
 
     def slice_parts(raw_pcm):
         """Return (pre_input_args, post_input_args, filter_args) for optional CUE track slicing."""
@@ -847,6 +858,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
                     post.extend(["-t", f"{expected_cue_length:.9f}"])
         if downmix_expr:
             filters.append(downmix_expr)
+        if relabel:
+            filters.append(f"channelmap=map={relabel[0]}:channel_layout={relabel[1]}")
         return pre, post, (["-af", ",".join(filters)] if filters else [])
 
     def decode_args(origin, origin_input=()):
@@ -882,7 +895,7 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
         encoded = mp4_audio(destination).info
         if source_layout:
             output_layout = _decoded_layout(destination)
-            if output_layout != source_layout:
+            if output_layout != expected_layout:
                 raise ValueError(tr("无法保留原声道布局（{source} → {output}）。请关闭「保留多声道」后重试。",
                                     source=source_layout[1], output=output_layout[1]))
         want = "mp4a.40.2" if mode == "aac" else "alac"

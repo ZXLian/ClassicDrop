@@ -551,7 +551,7 @@ def recover(device, backups=None):
     allowed = {"plan.json", "plan.tmp", "new.db"}
     allowed.update(("sidecar.part", "removed") if deletion else ("media.part",))
     if covers:
-        allowed.add("cover.part")
+        allowed.update(("cover.part", "cover.rollback.part"))
     if extras:
         allowed.add("extra.part")
     if {p.name for p in folder.iterdir() if not system.junk_file(p.name)} - allowed:
@@ -609,6 +609,7 @@ def recover(device, backups=None):
         raise ValueError(tr("缺少传输记录，已保留暂存文件：{folder}", folder=folder))
     if covers:
         _stage_file(device, "cover.part").unlink(missing_ok=True)
+        _stage_file(device, "cover.rollback.part").unlink(missing_ok=True)
     if extras:
         _stage_file(device, "extra.part").unlink(missing_ok=True)
     for name in (("sidecar.part" if deletion else "media.part"), "new.db", "plan.tmp", "plan.json"):

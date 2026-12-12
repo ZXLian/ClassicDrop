@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import shutil
 import unittest
 from pathlib import Path
@@ -43,6 +44,12 @@ class NativeCoverTests(unittest.TestCase):
         self.backups = self.site / "backups"
         self.device = mock_device(self.root)
         self.index = self.root / ART_DB
+
+    def tearDown_device(self):
+        """A fresh mock iPod, for a test that repeats its scenario."""
+        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.backups, ignore_errors=True)
+        self.device = mock_device(self.root)
 
     def send(self, files=(), **kwargs):
         result = transfer(self.device, files, self.backups, **kwargs)
@@ -180,6 +187,50 @@ class NativeCoverTests(unittest.TestCase):
             self.assert_cover(library, t, rgb)
         self.assertTrue(all(p.read_bytes().startswith(data) for p, data in before.items() if p != self.index))
         self.assertEqual(next(self.backups.rglob("ArtworkDB-*")).read_bytes(), before[self.index])
+
+    def test_power_cut_inside_a_cover_swap_rolls_back(self):
+        """FAT drops the old entry before the new one arrives; recovery must not stall on the missing file."""
+        real_replace = os.replace
+        for victim in ("index", "shard"):
+            with self.subTest(victim=victim):
+                self.tearDown_device()
+                self.send([covered_m4a(self.site / "first.m4a", "red")])
+                before = self.art_files()
+                audio = list((self.root / MUSIC).rglob("*.m4a"))
+                target = self.index if victim == "index" else sorted(p for p in before if p != self.index)[0]
+                def cut(src, dst, target=target):
+                    if Path(dst) == target:
+                        Path(dst).unlink()
+                        raise SystemExit  # the power is gone: no cleanup runs
+                    return real_replace(src, dst)
+                with patch("native_covers.os.replace", side_effect=cut), self.assertRaises(SystemExit):
+                    self.send([covered_m4a(self.site / "second.m4a", "blue")])
+                self.assertFalse(target.exists())
+                self.assertTrue((self.root / STAGE / "cover.part").is_file())
+                recover_interrupted(self.device, self.backups)
+                self.assertFalse((self.root / STAGE).exists())
+                self.assertEqual(self.art_files(), before)
+                self.assertEqual(list((self.root / MUSIC).rglob("*.m4a")), audio)
+                self.send([covered_m4a(self.site / "third.m4a", "blue")])  # writes work again
+                library = self.library()
+                for t, rgb in zip(library.snapshot.tracks, ((255, 0, 0), (0, 0, 255)), strict=True):
+                    self.assert_cover(library, t, rgb)
+
+    def test_missing_shard_without_its_staged_successor_keeps_the_journal(self):
+        self.send([covered_m4a(self.site / "first.m4a", "red")])
+        shard = sorted(p for p in self.art_files() if p != self.index)[0]
+        real_replace = os.replace
+        def cut(src, dst):
+            if Path(dst) == shard:
+                Path(dst).unlink()
+                Path(src).unlink()  # nothing left to restore from
+                raise SystemExit
+            return real_replace(src, dst)
+        with patch("native_covers.os.replace", side_effect=cut), self.assertRaises(SystemExit):
+            self.send([covered_m4a(self.site / "second.m4a", "blue")])
+        with self.assertRaisesRegex(OSError, "封面文件已变化"):
+            recover_interrupted(self.device, self.backups)
+        self.assertTrue((self.root / STAGE / "plan.json").is_file())
 
     def test_interruption_before_first_index_and_tampered_journal(self):
         song = covered_m4a(self.site / "one.m4a")

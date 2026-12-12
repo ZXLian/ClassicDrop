@@ -358,6 +358,35 @@ def publish_covers(device, covers):
             os.replace(part, path)
 
 
+def _restore_missing_shard(device, path, size, old):
+    """Put back a shard that went missing in its swap, from the prefix of the successor still staged in cover.part.
+
+    The successor keeps the old shard as its exact prefix (the engine checks that), so nothing needs the PC.
+    cover.part is left alone: it stays the only source until the shard is verified in place.
+    """
+    part = inside(device.root, STAGE + "/cover.part")
+    restore = inside(device.root, STAGE + "/cover.rollback.part")
+    if not part.is_file() or part.stat().st_size < size:
+        raise OSError(tr("封面文件已变化，保留恢复记录：{name}", name=path.name))
+    restore.unlink(missing_ok=True)
+    digest = hashlib.sha256()
+    with part.open("rb") as source, restore.open("xb") as out:
+        remaining = size
+        while remaining:
+            chunk = source.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            out.write(chunk)
+            remaining -= len(chunk)
+        out.flush()
+        system.flush_to_disk(out.fileno())
+    if remaining or digest.hexdigest() != old or fingerprint(restore) != old:
+        restore.unlink(missing_ok=True)
+        raise OSError(tr("封面文件已变化，保留恢复记录：{name}", name=path.name))
+    os.replace(restore, path)
+
+
 def settle_covers(device, records, backup_dir, committed):
     part = inside(device.root, STAGE + "/cover.part")
     # On rollback restore the old index before retiring any of its successor's thumbnails.
@@ -368,7 +397,10 @@ def settle_covers(device, records, backup_dir, committed):
         actual = fingerprint(path) if path.is_file() else None
         if actual == (new if committed else old):
             continue
-        if committed or actual != new:
+        # FAT drops a file's old entry before the new one arrives, so a power cut inside that swap leaves
+        # the file missing. Every cover file is published before the library, so this only happens on rollback.
+        swapping = actual is None and old is not None and not path.exists() and not path.is_symlink()
+        if committed or (actual != new and not swapping):
             raise OSError(tr("封面文件已变化，保留恢复记录：{name}", name=path.name))
         if old is None:
             path.unlink()
@@ -381,6 +413,8 @@ def settle_covers(device, records, backup_dir, committed):
             if fingerprint(part) != old:
                 raise OSError(tr("恢复封面索引时校验失败。"))
             os.replace(part, path)
+        elif swapping:
+            _restore_missing_shard(device, path, size, old)
         else:
             # The library engine verifies that every changed existing shard retains its exact prefix.
             digest = hashlib.sha256()

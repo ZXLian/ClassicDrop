@@ -339,16 +339,53 @@ class FormatsAndPlaylists(unittest.TestCase):
             self.assertEqual(_decoded_layout(files[0]), (8, "7.1"))
 
     def test_surround_layout_change_is_not_silently_transferred(self):
-        src = self.site / "Side.flac"
-        ffmpeg("-f", "lavfi", "-i", "anullsrc=r=44100:cl=5.1(side)", "-t", "0.12", "-c:a", "flac", src)
+        # MP4 has no quad layout: AAC and ALAC would store it as 4.0, moving the rear pair to a centre channel.
+        src = self.site / "Quad.flac"
+        ffmpeg("-f", "lavfi", "-i", "anullsrc=r=44100:cl=quad", "-t", "0.12", "-c:a", "flac", src)
         song, = scan_inputs([src], {}, lambda _: None, lambda: False)[0]
-        with patch("audio_convert._decoded_layout", side_effect=[(6, "5.1(side)"), (6, "5.1")]):
-            errors = []
-            with prepared_files([src], {}, self.root, lambda _: None, failed_out=errors,
-                                reviewed={src: replace(song, mode="alac-fit", preserve_channels=True)}) as files:
-                self.assertEqual(files, [])
-                self.assertEqual(len(errors), 1)
-                self.assertIn("5.1(side)", errors[0][-1])
+        for mode in ("alac-fit", "aac"):
+            with self.subTest(mode=mode):
+                errors = []
+                with prepared_files([src], {}, self.root, lambda _: None, failed_out=errors,
+                                    reviewed={src: replace(song, mode=mode, preserve_channels=True)}) as files:
+                    self.assertEqual(files, [])
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn("quad", errors[0][-1])
+
+    def test_loud_surround_downmix_does_not_clip(self):
+        src = self.site / "Loud-5.1.flac"
+        # The same loud sine on all six channels: summed into two without scaling it would peak near 1.5.
+        ffmpeg("-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.5,volume=14dB", "-af",
+               "pan=5.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0", "-c:a", "flac", "-sample_fmt", "s16", src)
+        song, = scan_inputs([src], {}, lambda _: None, lambda: False)[0]
+        for mode in ("aac", "alac-fit"):
+            with self.subTest(mode=mode):
+                with prepared_files([src], {}, self.root, lambda _: None,
+                                    reviewed={src: replace(song, mode=mode)}) as files:
+                    result, = files
+                    self.assertEqual(source_audio(result).info.channels, 2)
+                    raw = ffmpeg("-i", result, "-f", "f32le", "-")
+                    peak = max(abs(v) for v in struct.unpack(f"<{len(raw) // 4}f", raw))
+                    self.assertLess(peak, 0.95)
+
+    def test_side_surround_is_relabelled_to_the_mp4_layout_sample_for_sample(self):
+        for layout, mp4_layout, channels in (("5.1(side)", "5.1", 6), ("5.0(side)", "5.0", 5)):
+            src = self.site / f"Side-{channels}.flac"
+            ffmpeg("-f", "lavfi", "-i", f"anoisesrc=r=48000:a=0.3,aformat=channel_layouts={layout}:sample_fmts=s16",
+                   "-t", "0.3", "-c:a", "flac", src)
+            self.assertEqual(_decoded_layout(src), (channels, layout))
+            song, = scan_inputs([src], {}, lambda _: None, lambda: False)[0]
+            for mode in ("alac-fit", "aac"):
+                with self.subTest(layout=layout, mode=mode):
+                    errors = []
+                    with prepared_files([src], {}, self.root, lambda _: None, failed_out=errors,
+                                        reviewed={src: replace(song, mode=mode, preserve_channels=True)}) as files:
+                        self.assertEqual(errors, [])
+                        result, = files
+                        self.assertEqual(_decoded_layout(result), (channels, mp4_layout))
+                        if mode == "alac-fit":
+                            self.assertEqual(ffmpeg("-i", result, "-f", "s16le", "-"),
+                                             ffmpeg("-i", src, "-f", "s16le", "-"))
 
     def test_in_range_wav_flac_and_alac_preserve_original_samples(self):
         for rate, width, codec in ((44100, 2, "wav"), (48000, 2, "flac"), (44100, 3, "wav"), (44100, 3, "flac"),
