@@ -43,7 +43,7 @@ import theme
 from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, PlaylistKind, editable_playlist,
                      inside, is_audiobook, is_managed_media, is_music, is_podcast, is_video, listening,
                      move_playlist_entries, playlist_edit, readonly_explanation, readonly_log_detail, readonly_message,
-                     shuffle_issue_lines,
+                     shuffle_issue_lines, album_artist_suggestion, split_albums, with_album_artist,
                      reclassify_tracks, rename_device, rename_playlist)
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, read_embedded_lyrics, supports_embedded_lyrics)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover, square_cover
@@ -2663,6 +2663,79 @@ class App(RatingMixin):
                         else tr("章节序号") if is_audiobook(track) else tr("音轨号"))
         dialogs.open_edit_track_dialog(self.window, self.px, track, save, labels=edit_labels, number_label=number_label)
 
+    def set_album_artist(self):
+        self._flush_ratings(self._set_album_artist)
+
+    def _set_album_artist(self):
+        """One album artist for the whole album of the selected songs, which joins an album the iPod lists as several."""
+        dev, selected = self.device, self.selected()
+        if self.busy or not dev or not dev.writable or self.view == "queue" or not selected:
+            return
+        # The whole album, wherever the iPod has split it, and any selected song without an album name.
+        albums = {t.album.strip().casefold() for t in selected if t.album.strip()}
+        chosen = {t.track_id for t in selected}
+        tracks = [t for t in dev.library.snapshot.tracks if is_music(t)
+                  and (t.album.strip().casefold() in albums or (t.track_id in chosen and not t.album.strip()))]
+        current = {t.album_artist for t in tracks if t.album_artist}
+        initial = next(iter(current)) if len(current) == 1 else album_artist_suggestion(tracks)[0]
+        artists = sorted({t.artist for t in tracks if t.artist})
+        shown = tr("、").join(artists[:4]) + (tr("……") if len(artists) > 4 else "")
+        names = sorted({t.album for t in tracks if t.album})
+        album = names[0] if len(names) == 1 else tr("{n} 张专辑", n=len(names))
+        name = simpledialog.askstring(
+            tr("设置专辑艺术家"),
+            tr("「{album}」共 {n} 首，歌手：{artists}\n\n专辑艺术家相同的歌，在 iPod 上算同一张专辑并按音轨号排列。将它们的专辑艺术家设为：",
+               album=album, n=len(tracks), artists=shown or tr("未知")),
+            initialvalue=initial, parent=self.window)
+        if name is None:
+            return
+        try:
+            desired = with_album_artist(dev.library.snapshot, [t.track_id for t in tracks], name)
+        except ValueError as exc:
+            self._fail(tr("设置专辑艺术家"), str(exc), exc)
+            return
+        self._save(desired, tr("已设置 {n} 首歌曲的专辑艺术家。", n=len(tracks)))
+
+    def merge_split_albums(self):
+        self._flush_ratings(self._merge_split_albums)
+
+    def _merge_split_albums(self):
+        """工具与备份 → 合并被拆开的专辑…: give each album the iPod lists as several its shared lead artist."""
+        dev = self.device
+        if self.busy or not dev or not dev.writable:
+            return
+        sure, unsure = {}, []
+        for album, tracks in split_albums(dev.library.snapshot.tracks).items():
+            name, certain = album_artist_suggestion(tracks)
+            if certain:
+                sure[album] = (name, tracks)
+            else:
+                unsure.append(album)
+        if not sure and not unsure:
+            messagebox.showinfo(tr("合并被拆开的专辑"), tr("没有发现被拆开的专辑。"), parent=self.window)
+            return
+        later = (tr("\n\n以下专辑的歌手没有共同的主歌手，没有自动处理。需要的话，选中其中的歌曲后右键「设置专辑艺术家…」：\n{albums}",
+                    albums="\n".join(f"· {a}" for a in unsure[:10]) + (tr("\n……另有 {n} 张", n=len(unsure) - 10) if len(unsure) > 10 else ""))
+                 if unsure else "")
+        if not sure:
+            messagebox.showinfo(tr("合并被拆开的专辑"), tr("没有可以自动合并的专辑。") + later, parent=self.window)
+            return
+        lines = "\n".join(tr("· {album} → {name}（{n} 首）", album=album, name=name, n=len(tracks))
+                          for album, (name, tracks) in list(sure.items())[:15])
+        if len(sure) > 15:
+            lines += tr("\n……另有 {n} 张", n=len(sure) - 15)
+        if not messagebox.askokcancel(
+                tr("合并被拆开的专辑"),
+                tr("这些专辑没有专辑艺术家，又因合作歌手写法不同，在 iPod 上被拆成了几张，歌曲也不按音轨号排列。"
+                   "将把它们的专辑艺术家设为共同的主歌手：\n\n{lines}{later}\n\n只改 iPod 曲库，不改音频文件，改动前的曲库会备份在电脑上。",
+                   lines=lines, later=later),
+                parent=self.window):
+            return
+        snap = dev.library.snapshot
+        for name, tracks in sure.values():
+            snap = with_album_artist(snap, [t.track_id for t in tracks], name)
+        self._save(snap, tr("已合并 {n} 张被拆开的专辑。", n=len(sure)))
+
     def reclassify_selected(self, target_kind):
         self._flush_ratings(lambda: self._reclassify_selected(target_kind))
 
@@ -2780,6 +2853,9 @@ class App(RatingMixin):
             menu.add_command(label=tr("批量修改歌手") if len(selected) > 1 else edit_single,
                              state="normal" if writable and selected else "disabled",
                              command=self.edit_tags)
+            menu.add_command(label=tr("设置专辑艺术家…"),
+                             state="normal" if writable and selected and all(map(is_music, selected)) else "disabled",
+                             command=self.set_album_artist)
             audio_sel = bool(selected) and all(not is_video(t) for t in selected)
             kind_menu = tk.Menu(menu, tearoff=False)
             kind_menu.add_command(label=tr("音乐"), command=lambda: self.reclassify_selected("music"))
@@ -2852,6 +2928,7 @@ class App(RatingMixin):
         menu.add_command(label=tr("补齐设备封面"), command=self.repair_covers, state=cover_state)
         menu.add_command(label=tr("在线补齐缺失封面…"), command=self.fetch_missing_device_covers, state=cover_state)
         menu.add_command(label=tr("整理机内歌词…"), command=self.organize_lyrics, state=lyrics_state)
+        menu.add_command(label=tr("合并被拆开的专辑…"), command=self.merge_split_albums, state=music_state)
         menu.add_separator()
         has_media = bool(dev and any(map(is_managed_media, dev.library.snapshot.tracks)))
         menu.add_command(label=tr("备份 iPod 内容到电脑…"), command=self.backup_contents,

@@ -9,7 +9,7 @@ import hashlib
 import plistlib
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
@@ -1288,9 +1288,122 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
                 raise ValueError(f"{fallback_name}\n{reason}") from exc
             diagnostics.log.warning("跳过校验失败的媒体「%s」：%s", label, exc)
             failed_out.append((orig_key, label, reason))
+    fills = album_artist_fills([a.track for a in additions], device.library.snapshot.tracks)
+    if fills:
+        # Songs of one album naming featured artists differently would each form an album of their own.
+        for addition in additions:
+            if addition.track.track_id in fills:
+                addition.track = replace(addition.track, album_artist=fills[addition.track.track_id])
+        diagnostics.log.info("为 %d 首新歌补上专辑艺术家，避免同一张专辑在 iPod 上被拆开", len(fills))
     if surviving_indices_out is not None:
         surviving_indices_out[:] = kept_indices
     return additions, skipped, track_ids
+
+
+# What joins a featured artist to the lead one in an artist tag: "A/B", "A, B", "A & B", "A feat. B", "A x B".
+_ARTIST_SEPARATORS = re.compile(r"\s*(?:/|;|、|,|，|&|＆|\s(?:feat\.?|ft\.?|featuring|with|x|×|vs\.?)\s)\s*", re.I)
+
+
+def lead_artist(artist):
+    """The first artist named in an artist tag: "Travis Scott" in "Travis Scott/Young Thug"."""
+    return _ARTIST_SEPARATORS.split((artist or "").strip(), maxsplit=1)[0].strip()
+
+
+def led_by(artist, name):
+    """Whether the artist tag is name, or name and then featured artists ("AC/DC feat. X" is led by "AC/DC")."""
+    artist, name = (artist or "").strip(), (name or "").strip()
+    if not name:
+        return False
+    if artist.casefold() == name.casefold():
+        return True
+    return (artist[:len(name)].casefold() == name.casefold()
+            and bool(_ARTIST_SEPARATORS.match(artist, len(name))))
+
+
+def album_artist_suggestion(tracks):
+    """(name, certain) for the tracks of one album: the lead artist all of them share (certain), else the most
+    common lead artist, else ("", False).
+
+    The shortest whole artist tag wins when every other tag starts with it and a separator, so a name that holds
+    a separator itself stays whole: "AC/DC" for "AC/DC" and "AC/DC feat. X", not "AC".
+    """
+    artists = [a for t in tracks if (a := (t.artist or "").strip())]
+    if artists:
+        base = min(artists, key=len)
+        if all(led_by(a, base) for a in artists):
+            return base, True
+    leads = [lead for t in tracks if (lead := lead_artist(t.artist))]
+    if not leads:
+        return "", False
+    counts = Counter(lead.casefold() for lead in leads)
+    top = counts.most_common(1)[0][0]
+    return next(lead for lead in leads if lead.casefold() == top), len(counts) == 1
+
+
+def _album_key(track):
+    return track.album.strip().casefold()
+
+
+def split_albums(tracks):
+    """Music albums the iPod lists as several: one album name, no album artist, artists written differently.
+
+    The iPod, like iTunes, takes an album to be its name and album artist, or each song's own artist without
+    one, so "A" and "A/B" on one album become two. Returns {album name: tracks}.
+    """
+    by_album = defaultdict(list)
+    for track in tracks:
+        if is_music(track) and track.album.strip():
+            by_album[_album_key(track)].append(track)
+    return {members[0].album: tuple(members) for members in by_album.values()
+            if not any(t.album_artist for t in members) and len({t.artist for t in members}) > 1}
+
+
+def album_artist_fills(new_tracks, existing=()):
+    """{track_id: album artist} for new songs that would otherwise split their album on the iPod.
+
+    A new song without an album artist gets one when the songs of its album, new and already on the iPod, all
+    name the same lead artist but not all the same artist tag, or when the album on the iPod already has one
+    album artist that is the song's lead artist. Anything less certain is left as tagged.
+    """
+    pending = defaultdict(list)
+    for track in new_tracks:
+        if is_music(track) and track.album.strip() and not track.album_artist and lead_artist(track.artist):
+            pending[_album_key(track)].append(track)
+    named, plain = defaultdict(set), defaultdict(list)
+    for track in existing:
+        if is_music(track) and track.album.strip():
+            if track.album_artist:
+                named[_album_key(track)].add(track.album_artist)
+            else:
+                plain[_album_key(track)].append(track)
+    fills = {}
+    for key, tracks in pending.items():
+        names = named.get(key)
+        if names:
+            name, = names if len(names) == 1 else (None,)
+            if name and all(led_by(t.artist, name) or lead_artist(t.artist).casefold() == name.casefold()
+                            for t in tracks):
+                fills.update((t.track_id, name) for t in tracks)
+            continue
+        album = tracks + plain.get(key, [])
+        if len({t.artist for t in album}) < 2:
+            continue
+        name, certain = album_artist_suggestion(album)
+        if certain:
+            fills.update((t.track_id, name) for t in tracks)
+    return fills
+
+
+def with_album_artist(snapshot, track_ids, name):
+    """The snapshot with name as the album artist of these tracks."""
+    ids = set(track_ids)
+    name = (name or "").strip()
+    if len(name) > 255 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError(tr("请输入一行内、不超过 255 个字符的专辑艺术家。"))
+    if not ids <= {t.track_id for t in snapshot.tracks}:
+        raise ValueError(tr("有曲目已不在当前曲库中。请刷新后再操作。"))
+    return replace(snapshot, tracks=tuple(replace(t, album_artist=name) if t.track_id in ids else t
+                                          for t in snapshot.tracks))
 
 
 def editable_playlist(playlist):

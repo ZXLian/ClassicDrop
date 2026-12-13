@@ -112,6 +112,8 @@ To fix songs sent earlier, select songs by the same artist, right-click "Change 
 
 Removing a song from a playlist keeps it on the iPod. Editing library information never writes to the tags inside the audio files. Export keeps the original audio with a readable file name and numbers files whose names clash but whose content differs. You can also open an iPod root folder copied to the computer by passing it as an argument, e.g. `ClassicDrop.exe "D:\iPod copy"`.
 
+Like iTunes, the iPod takes an album to be its name and album artist, or each song's own artist when there is no album artist. So an album without an album artist whose collaborations are tagged like "Travis Scott/Young Thug" appears on the iPod as several albums of the same name, out of track order. When the songs of an album sent together all begin with the same lead artist (separated by `/`, `,`, `&`, `feat.` and the like) and have no album artist, the app writes that lead artist as the album artist in the iPod's library (your source files are unchanged). For albums already split on the iPod, use "Tools & Backup → Join Split Albums…" to fix them in one go, or select their songs, right-click and choose "Set Album Artist…".
+
 ## Delete music and rename the iPod
 
 Select one or more songs, right-click and choose "Delete Songs from iPod"; the confirmation shows the device, the number of songs and some titles. Confirming removes the songs from the library and its playlists and frees their space on the iPod. Songs synced by iTunes with Genius on are also removed from the iPod's Genius data (`Extras.itdb`), which is backed up on the computer first. In "All Songs", Delete opens this confirmation; in a playlist, Delete only removes the selected entries from the playlist.
