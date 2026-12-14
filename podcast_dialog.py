@@ -814,7 +814,8 @@ class PodcastFeedDialog(tk.Toplevel):
         if not self.cancelled.is_set() and self.winfo_exists():
             self.timer = self.after(50, self._poll)
 
-    def _close(self):
+    def destroy(self):
+        # Closing the parent destroys the dialog directly, without calling cancel().
         self.cancelled.set()
         if self.timer is not None:
             try:
@@ -822,12 +823,16 @@ class PodcastFeedDialog(tk.Toplevel):
             except tk.TclError:
                 pass
             self.timer = None
+
         try:
             self.canvas.unbind_all("<MouseWheel>")
             self.sub_canvas.unbind_all("<MouseWheel>")
         except tk.TclError:
             pass
         theme.release_tk_vars(self)
+        super().destroy()
+
+    def _close(self):
         if self.winfo_exists():
             self.destroy()
         if self.previous_grab and self.previous_grab.winfo_exists():

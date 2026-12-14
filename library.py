@@ -1242,11 +1242,12 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
                 raise ValueError(tr("请选择受支持的音频（MP3/M4A/M4B/WAV）或已转码的 iPod 视频（M4V）文件。"))
             size = source.stat().st_size
             digest = fingerprint(source)
-            # Read each matching-size device file at most once, even in large batches.
-            for existing_id, rel in by_size.pop(size, ()):
-                candidate = inside(device.root, rel)
-                if candidate.is_file():
-                    seen.setdefault(fingerprint(candidate), existing_id)
+            # A confirmed replacement or second copy needs the source digest, not another device scan.
+            if not allow_dup:
+                for existing_id, rel in by_size.pop(size, ()):
+                    candidate = inside(device.root, rel)
+                    if candidate.is_file():
+                        seen.setdefault(fingerprint(candidate), existing_id)
             if digest in seen and not allow_dup:
                 skipped += 1
                 track_ids.append(seen[digest])
@@ -1288,13 +1289,6 @@ def select_additions(device, files, report, *, reviewed_items=(), allow_duplicat
                 raise ValueError(f"{fallback_name}\n{reason}") from exc
             diagnostics.log.warning("跳过校验失败的媒体「%s」：%s", label, exc)
             failed_out.append((orig_key, label, reason))
-    fills = album_artist_fills([a.track for a in additions], device.library.snapshot.tracks)
-    if fills:
-        # Songs of one album naming featured artists differently would each form an album of their own.
-        for addition in additions:
-            if addition.track.track_id in fills:
-                addition.track = replace(addition.track, album_artist=fills[addition.track.track_id])
-        diagnostics.log.info("为 %d 首新歌补上专辑艺术家，避免同一张专辑在 iPod 上被拆开", len(fills))
     if surviving_indices_out is not None:
         surviving_indices_out[:] = kept_indices
     return additions, skipped, track_ids
@@ -1327,6 +1321,12 @@ def album_artist_suggestion(tracks):
     The shortest whole artist tag wins when every other tag starts with it and a separator, so a name that holds
     a separator itself stays whole: "AC/DC" for "AC/DC" and "AC/DC feat. X", not "AC".
     """
+    named = {t.album_artist for t in tracks if t.album_artist}
+    if named:
+        if len(named) != 1:
+            return "", False
+        name, = named
+        return name, all(led_by(t.artist, name) for t in tracks if not t.album_artist)
     artists = [a for t in tracks if (a := (t.artist or "").strip())]
     if artists:
         base = min(artists, key=len)
@@ -1345,53 +1345,50 @@ def _album_key(track):
 
 
 def split_albums(tracks):
-    """Music albums the iPod lists as several: one album name, no album artist, artists written differently.
-
-    The iPod, like iTunes, takes an album to be its name and album artist, or each song's own artist without
-    one, so "A" and "A/B" on one album become two. Returns {album name: tracks}.
-    """
+    """Albums split by missing tags, never two explicitly different album artists."""
     by_album = defaultdict(list)
     for track in tracks:
         if is_music(track) and track.album.strip():
             by_album[_album_key(track)].append(track)
     return {members[0].album: tuple(members) for members in by_album.values()
-            if not any(t.album_artist for t in members) and len({t.artist for t in members}) > 1}
+            if len({t.album_artist or t.artist for t in members}) > 1
+            and len({t.album_artist for t in members if t.album_artist}) <= 1}
 
 
-def album_artist_fills(new_tracks, existing=()):
-    """{track_id: album artist} for new songs that would otherwise split their album on the iPod.
-
-    A new song without an album artist gets one when the songs of its album, new and already on the iPod, all
-    name the same lead artist but not all the same artist tag, or when the album on the iPod already has one
-    album artist that is the song's lead artist. Anything less certain is left as tagged.
-    """
-    pending = defaultdict(list)
+def album_artist_fills(new_tracks, existing=(), *, include_existing=False):
+    """Fill only missing tags on albums touched by the incoming music and with a single clear lead."""
+    groups = defaultdict(list)
     for track in new_tracks:
-        if is_music(track) and track.album.strip() and not track.album_artist and lead_artist(track.artist):
-            pending[_album_key(track)].append(track)
-    named, plain = defaultdict(set), defaultdict(list)
-    for track in existing:
         if is_music(track) and track.album.strip():
-            if track.album_artist:
-                named[_album_key(track)].add(track.album_artist)
-            else:
-                plain[_album_key(track)].append(track)
+            groups[_album_key(track)].append(track)
+    if not groups:
+        return {}
+    incoming = {t.track_id for album in groups.values() for t in album}
+    for track in existing:
+        if is_music(track) and _album_key(track) in groups:
+            groups[_album_key(track)].append(track)
     fills = {}
-    for key, tracks in pending.items():
-        names = named.get(key)
-        if names:
-            name, = names if len(names) == 1 else (None,)
-            if name and all(led_by(t.artist, name) or lead_artist(t.artist).casefold() == name.casefold()
-                            for t in tracks):
-                fills.update((t.track_id, name) for t in tracks)
-            continue
-        album = tracks + plain.get(key, [])
-        if len({t.artist for t in album}) < 2:
+    for album in groups.values():
+        if not any(t.album_artist for t in album) and len({t.artist for t in album}) < 2:
             continue
         name, certain = album_artist_suggestion(album)
-        if certain:
-            fills.update((t.track_id, name) for t in tracks)
+        if certain and all(t.album_artist or led_by(t.artist, name) for t in album):
+            fills.update((t.track_id, name) for t in album
+                         if not t.album_artist and (include_existing or t.track_id in incoming))
     return fills
+
+
+def append_tracks(snapshot, additions):
+    """Group only surviving additions and their album mates, in the same library transaction."""
+    fills = album_artist_fills([a.track for a in additions], snapshot.tracks, include_existing=True)
+    tracks = snapshot.tracks
+    if fills:
+        tracks = tuple(replace(t, album_artist=fills[t.track_id]) if t.track_id in fills else t for t in tracks)
+        for addition in additions:
+            if addition.track.track_id in fills:
+                addition.track = replace(addition.track, album_artist=fills[addition.track.track_id])
+        diagnostics.log.info("为 %d 首歌补上专辑艺术家，避免同一张专辑在 iPod 上被拆开", len(fills))
+    return replace(snapshot, tracks=tracks + tuple(a.track for a in additions))
 
 
 def with_album_artist(snapshot, track_ids, name):

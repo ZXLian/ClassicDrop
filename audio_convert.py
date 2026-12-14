@@ -14,6 +14,7 @@ from imageio_ffmpeg import get_ffmpeg_exe
 from cue import CueKey
 import diagnostics
 import encoders
+import space
 from lyrics import (DEFAULT_LYRICS_MODE, find_sidecar_lyrics, mp3_needs_v23_lyrics, normalize_newlines,
                     read_embedded_lyrics, resolve_lyrics, supports_embedded_lyrics, write_embedded_lyrics)
 import system
@@ -927,6 +928,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
                 raise
             except Exception as exc:
                 destination.unlink(missing_ok=True)
+                if space.disk_full(exc) or isinstance(exc, space.NoSpaceError):
+                    raise
                 diagnostics.log.warning("afconvert AAC 编码或校验失败，改用下一种编码器。%s", exc)
             else:
                 diagnostics.log.info("afconvert AAC 编码：%s", source.name)
@@ -941,6 +944,8 @@ def _convert(source, mode, destination, *, song=None, cue=None, allow_alac=True,
                 raise
             except Exception as exc:
                 destination.unlink(missing_ok=True)
+                if space.disk_full(exc) or isinstance(exc, space.NoSpaceError):
+                    raise
                 diagnostics.log.warning("%s 编码或校验失败，改用下一种编码器。%s", label, exc)
                 continue
             diagnostics.log.info("%s 编码：%s", label, source.name)
@@ -1040,6 +1045,8 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
         except Cancelled:
             raise
         except Exception as exc:
+            if space.disk_full(exc) or isinstance(exc, space.NoSpaceError):
+                raise
             reason = diagnostics.friendly_error(exc)
             if failed_out is None:
                 if reviewed or isinstance(item, CueKey):
@@ -1144,6 +1151,8 @@ def prepared_files(files, formats, device_root, report, *, reviewed=None, allow_
             except Exception as exc:
                 if dest is not None:
                     dest.unlink(missing_ok=True)
+                if space.disk_full(exc) or isinstance(exc, space.NoSpaceError):
+                    raise
                 err_name = song.display_name if song else source.name
                 reason = diagnostics.friendly_error(exc)
                 if failed_out is None:

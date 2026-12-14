@@ -13,7 +13,6 @@ from test_classicdrop import FIXTURES, Device, mock_device
 from iPodDB.library import Track, TrackMetadata
 from library import (album_artist_fills, album_artist_suggestion, lead_artist, led_by, split_albums,
                      with_album_artist)
-import transfer as transfer_module
 from transfer import transfer, update_library
 
 
@@ -50,6 +49,14 @@ class Rules(unittest.TestCase):
         tracks = [song(1, "A", "One"), song(2, "A/B", "One"), song(3, "C", "Two"), song(4, "C", "Two"),
                   song(5, "D", "Three", album_artist="D"), song(6, "D & E", "Three", album_artist="D")]
         self.assertEqual(set(split_albums(tracks)), {"One"})
+
+    def test_only_compatible_partially_tagged_albums_are_merge_candidates(self):
+        named = song(1, "A", album_artist="A")
+        plain = song(2, "A/B")
+        self.assertEqual(split_albums([named, plain]), {"Album": (named, plain)})
+        self.assertEqual(split_albums([named, song(3, "A")]), {})
+        self.assertEqual(split_albums([named, plain, song(3, "B", album_artist="B")]), {})
+        self.assertEqual(album_artist_fills([named, plain]), {2: "A"})
 
     def test_fills_only_what_is_certain(self):
         new = [song(-1, "A"), song(-2, "A/B"), song(-3, "X", "Other"), song(-4, "Y", "Other")]
@@ -113,16 +120,18 @@ class OnTheIpod(unittest.TestCase):
         self.assertEqual(len({album_id for _, _, album_id in rows}), 1)
         self.assertEqual({aa for _, aa, _ in rows}, {"Travis Scott"})
 
+    def test_featured_song_sent_first_is_joined_when_the_lead_arrives(self):
+        transfer(self.device, [self.tagged(1, "A/B")], self.backups)
+        self.assertEqual(self.album()[0][1], "")
+        transfer(self.device, [self.tagged(2, "A")], self.backups)
+        rows = self.album()
+        self.assertEqual({aa for _, aa, _ in rows}, {"A"})
+        self.assertEqual(len({album_id for _, _, album_id in rows}), 1)
+
     def test_an_album_already_split_on_the_ipod_is_joined(self):
         files = [self.tagged(1, "A"), self.tagged(2, "A/B"), self.tagged(3, "A"), self.tagged(4, "A/C")]
         # As an older version sent it: no album artist, so the iPod lists three albums.
-        real = transfer_module.select_additions
-        def unfilled(*args, **kwargs):
-            additions, skipped, ids = real(*args, **kwargs)
-            for addition in additions:
-                addition.track = replace(addition.track, album_artist="")
-            return additions, skipped, ids
-        with patch("transfer.select_additions", side_effect=unfilled):
+        with patch("library.album_artist_fills", return_value={}):
             transfer(self.device, files, self.backups)
         self.assertEqual(len({album_id for _, _, album_id in self.album()}), 3)
         snap = self.device.library.snapshot

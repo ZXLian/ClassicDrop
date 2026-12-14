@@ -1,4 +1,3 @@
-import logging
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -18,7 +17,6 @@ from iPodDB.iTunesDB.writer.signature import sign_hash58, sign_hash72, verify_ha
 from library import DB, MUSIC, Device, fingerprint, playlist_edit
 from transfer import STAGE, device_lock, export_tracks, recover_interrupted, transfer
 
-logging.disable(logging.WARNING)
 GUID = bytes.fromhex("0011223344556677")
 FIXTURES = ROOT / "tests" / "fixtures"
 
@@ -315,10 +313,10 @@ class TransferTests(unittest.TestCase):
         self.assertFalse((self.root / STAGE).exists())
         self.assertEqual(list((self.root / MUSIC).rglob("*.mp3")), [])
         from transfer import recover
-        def crash_after_commit(dev, backups=None):
+        def crash_after_commit(dev, backups=None, **options):
             if (self.root / DB).read_bytes() != dev.original:
                 raise SystemExit()
-            recover(dev, backups)
+            recover(dev, backups, **options)
         with patch("transfer.recover", side_effect=crash_after_commit), self.assertRaises(SystemExit):
             self.send(files)
         self.assertEqual(len(self.refresh().tracks), 2)

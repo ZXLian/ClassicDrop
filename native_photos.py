@@ -348,7 +348,7 @@ def recover_photos(device, backups=None):
     if not folder.exists():
         return
     allowed = {"plan.json", "plan.tmp", "photo.part", "shard.rollback.part", "db.rollback.part"}
-    if {p.name for p in folder.iterdir() if not system.junk_file(p.name)} - allowed:
+    if {p.name for p in folder.iterdir() if not system.stage_junk(p)} - allowed:
         raise ValueError(tr("照片暂存目录内含有无法识别的文件，请检查：{folder}", folder=folder))
     journal = _photo_stage_file(device, "plan.json")
     plan = None
@@ -415,6 +415,7 @@ def recover_photos(device, backups=None):
     elif any(_photo_stage_file(device, name).exists() for name in allowed - {"plan.tmp"}):
         raise ValueError(tr("缺少照片传输记录，已保留暂存文件：{folder}", folder=folder))
     # Remove the journal only after all data files have been settled.
+    system.clean_stage_junk(folder)
     for name in ("photo.part", "shard.rollback.part", "db.rollback.part", "plan.tmp", "plan.json"):
         _photo_stage_file(device, name).unlink(missing_ok=True)
     folder.rmdir()

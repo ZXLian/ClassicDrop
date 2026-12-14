@@ -260,12 +260,10 @@ class App(RatingMixin):
         self._search_trace = self.search.trace_add("write", self._search_changed)
         window.bind("<Destroy>", self._on_window_destroy, add="+")
         self.render()
-        window.after(65, self._poll)
-        window.after(120, theme.title_bar, window)
-        if check_updates:
-            window.after(1500, self.check_updates)
-        if watch_devices:
-            window.after(2000, self._watch_devices)
+        self._poll_after = window.after(65, self._poll)
+        self._title_after = window.after(120, theme.title_bar, window)
+        self._update_after = window.after(1500, self.check_updates) if check_updates else None
+        self._watch_after = window.after(2000, self._watch_devices) if watch_devices else None
         window.protocol("WM_DELETE_WINDOW", self.close)
         window.report_callback_exception = self._callback_error
 
@@ -689,7 +687,7 @@ class App(RatingMixin):
             self._tick_player()
         finally:
             if self.window.winfo_exists():
-                self.window.after(65, self._poll)
+                self._poll_after = self.window.after(65, self._poll)
 
     def _buttons(self):
         writable = self.device and self.device.writable and not self.busy
@@ -777,7 +775,7 @@ class App(RatingMixin):
                 Thread(target=look, daemon=True).start()
         finally:
             if self._watching and self.window.winfo_exists():
-                self.window.after(2000, self._watch_devices)
+                self._watch_after = self.window.after(2000, self._watch_devices)
 
     def _volumes_changed(self, volumes, found):
         """volumes is what is mounted now; found are the iPods among the volumes that were not there before."""
@@ -2104,11 +2102,13 @@ class App(RatingMixin):
                 if path not in failed_keys and (done_keys is None or path in done_keys):
                     self.pending.pop(path, None)
             stop_note = ""
-            cleanup_failed = partial is not None and partial.done_parts == partial.parts
+            cleanup_failed = partial is not None and partial.recovery_pending
             if cleanup_failed:
-                # All batches were committed. The replacement error already describes recovery;
-                # do not report a fictional next batch or encourage another transfer.
                 stop_note = "\n" + str(partial.cause)
+                if partial.done_parts < partial.parts:
+                    left = sum(1 for path in reviewed if path in self.pending and path not in failed_keys)
+                    stop_note += tr("\n已写入前 {done_parts}/{parts} 批，剩下 {left} {unit}仍在待传列表里。",
+                                    done_parts=partial.done_parts, parts=partial.parts, left=left, unit=_unit(bkind, left))
             elif partial is not None:
                 left = sum(1 for path in reviewed if path in self.pending and path not in failed_keys)
                 where = tr("第 {value}/{parts} 批", value=partial.done_parts + 1, parts=partial.parts)
@@ -2135,7 +2135,8 @@ class App(RatingMixin):
                 if stop_note:
                     message, title = message + stop_note, (tr("已取消") if partial.cancelled else tr("未能传完"))
                 self.status.set(message)
-                self.transfer_panel.finish(title, message, failures=len(failed), ok=not failed)
+                self.transfer_panel.finish(title, message, failures=len(failed), ok=not failed and not partial,
+                                           can_eject=not cleanup_failed)
                 return
             if replaced:
                 parts = []
@@ -2171,7 +2172,7 @@ class App(RatingMixin):
                 message += tr("取消时已经开始提交，这一批已经写入。")
             if not cleanup_failed:
                 message += tr("可以安全弹出设备。")
-            self.transfer_panel.finish(title, message, failures=len(failed), ok=ok)
+            self.transfer_panel.finish(title, message, failures=len(failed), ok=ok, can_eject=not cleanup_failed)
             self.load(dev.root, _guid_hex(dev), message, show_target)
 
         cover_mode = self.cover_mode
@@ -2726,14 +2727,14 @@ class App(RatingMixin):
             lines += tr("\n……另有 {n} 张", n=len(sure) - 15)
         if not messagebox.askokcancel(
                 tr("合并被拆开的专辑"),
-                tr("这些专辑没有专辑艺术家，又因合作歌手写法不同，在 iPod 上被拆成了几张，歌曲也不按音轨号排列。"
-                   "将把它们的专辑艺术家设为共同的主歌手：\n\n{lines}{later}\n\n只改 iPod 曲库，不改音频文件，改动前的曲库会备份在电脑上。",
+                tr("这些专辑有歌曲缺少专辑艺术家，在 iPod 上被拆成了几张，歌曲也不按音轨号排列。"
+                   "将为这些歌曲补上专辑艺术家：\n\n{lines}{later}\n\n只改 iPod 曲库，不改音频文件，改动前的曲库会备份在电脑上。",
                    lines=lines, later=later),
                 parent=self.window):
             return
         snap = dev.library.snapshot
         for name, tracks in sure.values():
-            snap = with_album_artist(snap, [t.track_id for t in tracks], name)
+            snap = with_album_artist(snap, [t.track_id for t in tracks if not t.album_artist], name)
         self._save(snap, tr("已合并 {n} 张被拆开的专辑。", n=len(sure)))
 
     def reclassify_selected(self, target_kind):
@@ -3566,6 +3567,10 @@ class App(RatingMixin):
 
     def _on_window_destroy(self, event):
         if event.widget is self.window:
+            self._watching = False
+            for timer in (self._poll_after, self._watch_after, self._title_after, self._update_after):
+                if timer is not None:
+                    self.window.after_cancel(timer)
             if getattr(self, "_search_trace", None):
                 try:
                     self.search.trace_remove("write", self._search_trace)

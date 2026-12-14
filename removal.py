@@ -260,7 +260,7 @@ def settle_removal(device, plan, backups, committed):
     slots = inside(device.root, STAGE + "/removed")
     if slots.exists():
         expected = {str(i) for i in range(len(receipt["media"]))}
-        if any(p.name not in expected and not system.junk_file(p.name) for p in slots.iterdir()):
+        if any(p.name not in expected and not system.stage_junk(p) for p in slots.iterdir()):
             raise ValueError(tr("暂存目录中出现其他文件，请检查后再恢复。"))
     for i, (relative, stamp) in enumerate(receipt["media"]):
         slot = inside(device.root, STAGE + "/removed/" + str(i))
@@ -286,6 +286,7 @@ def settle_removal(device, plan, backups, committed):
             if not original.is_file():
                 raise ValueError(tr("暂存音频和原文件均不可用：{relative}", relative=relative))
     if slots.is_dir():
+        system.clean_stage_junk(slots)
         slots.rmdir()
     if committed:
         _apply_sidecars(device, receipt["sidecars"])
@@ -300,8 +301,15 @@ def _apply_sidecars(device, updates):
         live = inside(device.root, "iPod_Control/iTunes/" + name)
         result = base64.b64decode(new, validate=True) if new is not None else None
         actual = fingerprint(live) if live.exists() else None
-        if actual == (_digest(result) if result is not None else None):
+        wanted = _digest(result) if result is not None else None
+        if actual == wanted:
             if readonly and result is not None:
+                live.chmod(stat.S_IREAD)
+            continue
+        # FAT can lose the target entry mid-swap. Only finish a move proved by the checked PC receipt.
+        if actual is None and part.is_file() and fingerprint(part) == wanted:
+            part.rename(live)
+            if readonly:
                 live.chmod(stat.S_IREAD)
             continue
         if actual != old:
@@ -309,7 +317,7 @@ def _apply_sidecars(device, updates):
         if result is not None:
             part.unlink(missing_ok=True)
             write_file(part, result)
-            if fingerprint(part) != _digest(result):
+            if fingerprint(part) != wanted:
                 raise OSError(tr("播放记录写入校验失败：{name}", name=name))
         if readonly:
             live.chmod(stat.S_IWRITE)

@@ -16,6 +16,7 @@ import os
 import re
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -124,8 +125,11 @@ def _details(track):
             "season": track.season_number, "episode": track.episode_number}
 
 
-def _signature(track, layout, artwork_id):
-    payload = json.dumps([_details(track), layout, bool(artwork_id)], ensure_ascii=False, sort_keys=True)
+def _signature(track, layout, artwork_id, *, legacy=False):
+    # Old manifests recorded only the presence of artwork and no output path.
+    fields = [_details(track), layout, bool(artwork_id)] if legacy else [
+        _details(track), layout, artwork_id, category(track), relative_parts(track, layout)]
+    payload = json.dumps(fields, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf8")).hexdigest()
 
 
@@ -157,29 +161,104 @@ def _load_manifest(directory):
 def _save_manifest(directory, manifest):
     path = directory / MANIFEST
     raw = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf8")
-    with tempfile.NamedTemporaryFile(dir=directory, prefix=".classicdrop-", suffix=".json", delete=False) as out:
-        temp = Path(out.name)
-        out.write(raw)
-        out.flush()
-        system.flush_to_disk(out.fileno())
+    out = tempfile.NamedTemporaryFile(dir=directory, prefix=".classicdrop-", suffix=".json", delete=False)
+    temp = Path(out.name)
     try:
+        with out:
+            out.write(raw)
+            out.flush()
+            system.flush_to_disk(out.fileno())
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 
 
+def _replay_checkpoints(directory, manifest):
+    name = manifest.pop("pending", None)
+    if not isinstance(name, str) or not re.fullmatch(r"\.classicdrop-[a-z0-9_]+\.pending", name):
+        return None
+    path = directory / name
+    if path.is_symlink() or not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        for line in stream:
+            if not line.endswith(b"\n"):
+                break  # power lost during the last append
+            try:
+                changes = json.loads(line)
+            except ValueError:
+                changes = None
+            if not isinstance(changes, dict) or not all(isinstance(v, dict) for v in changes.values()):
+                raise ValueError(tr("备份增量记录无效，已保留现场：{name}", name=name))
+            manifest["items"].update(changes)
+    return path
+
+
+@contextmanager
+def _checkpoints(directory, manifest, previous, count):
+    """Publish the journal name before copying and retire it only after the full manifest is durable."""
+    pending = {}
+    stream = None
+    if count >= _SAVE_EVERY:
+        stream = tempfile.NamedTemporaryFile(dir=directory, prefix=".classicdrop-", suffix=".pending", delete=False)
+        try:
+            _save_manifest(directory, dict(manifest, pending=Path(stream.name).name))
+        except BaseException:
+            stream.close()
+            Path(stream.name).unlink(missing_ok=True)
+            raise
+
+    def record(key, item):
+        if stream is not None:
+            pending[key] = item
+            if len(pending) >= _SAVE_EVERY:
+                raw = json.dumps(pending, ensure_ascii=False, separators=(",", ":"))
+                stream.write(raw.encode("utf8") + b"\n")
+                stream.flush()
+                system.flush_to_disk(stream.fileno())
+                pending.clear()
+
+    try:
+        yield record
+    finally:
+        if stream is not None:
+            stream.close()
+        _save_manifest(directory, manifest)
+        if stream is not None:
+            Path(stream.name).unlink(missing_ok=True)
+        if previous is not None:
+            previous.unlink(missing_ok=True)
+
+
 def _safe_entry(directory, entry):
     """The copy a manifest entry points at, or None when the entry is not one this program could have written."""
     rel = entry.get("path") if isinstance(entry, dict) else None
-    if not isinstance(rel, str) or not rel or rel.startswith("/") or ":" in rel or ".." in rel.split("/"):
+    if not isinstance(rel, str) or not rel or "\\" in rel or rel.startswith("/") or ":" in rel or ".." in rel.split("/"):
         return None
-    return directory.joinpath(*rel.split("/"))
+    try:
+        return inside(directory, rel)
+    except (OSError, ValueError):
+        return None
 
 
 def _intact(path, entry):
-    """True while the copy is exactly as this program left it (same size and modification time)."""
+    """Cheap scan filter only; never authorizes replacing or deleting a file."""
     try:
         return path is not None and path.is_file() and not path.is_symlink() and _stamp(path) == entry.get("file")
+    except OSError:
+        return False
+
+
+def _owned(directory, path, entry):
+    """Recheck the finished copy at the point of use. Legacy entries without a digest are never destructive."""
+    try:
+        if path is None or not entry.get("sha256") or _safe_entry(directory, entry) != path:
+            return False
+        if not path.is_file() or path.is_symlink():
+            return False
+        before = _stamp(path)
+        return (entry.get("file", before) == before and fingerprint(path) == entry["sha256"]
+                and _stamp(path) == before and not path.is_symlink())
     except OSError:
         return False
 
@@ -329,10 +408,9 @@ def _remove_empty_parents(path, stop):
         folder = folder.parent
 
 
-def _place(temp, destination, replace_ok):
-    """Move the finished copy to destination, replacing it only when replace_ok; returns where it went."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if replace_ok:
+def _place(temp, destination, directory, old, entry):
+    """Publish only over a verified copy of the same item; otherwise reserve a new name."""
+    if old == destination and _owned(directory, old, entry):
         os.replace(temp, destination)
         return destination
     while True:
@@ -345,8 +423,10 @@ def _place(temp, destination, replace_ok):
                 os.link(temp, target)  # fails when target appeared meanwhile; rename would overwrite it
             except FileExistsError:
                 raise
-            except OSError:  # FAT and exFAT disks have no hard links: checked just above instead
-                temp.rename(target)
+            except OSError:  # FAT and exFAT disks have no hard links
+                with target.open("xb"):
+                    pass
+                os.replace(temp, target)
                 return target
             temp.unlink()
             return target
@@ -370,6 +450,7 @@ def backup_device(device, directory, *, layout=DEFAULT_LAYOUT, report=lambda _: 
         raise ValueError(tr("曲库已改变。请刷新设备。"))
     result = BackupResult(directory)
     manifest = _load_manifest(directory)
+    previous = _replay_checkpoints(directory, manifest)
     items = manifest["items"]
     artwork = _Artwork(device)
     prefix = device.backup_key + "|"
@@ -391,14 +472,19 @@ def backup_device(device, directory, *, layout=DEFAULT_LAYOUT, report=lambda _: 
                 raise ValueError(tr("设备上找不到这一项的文件。"))
             key = prefix + location.casefold()
             stamp = _stamp(source)
-            signature = _signature(track, layout, artwork.artwork_id(track))
+            art = artwork.artwork_id(track)
+            signature = _signature(track, layout, art)
             entry = items.get(key)
             old = _safe_entry(directory, entry) if entry else None
             intact = entry is not None and _intact(old, entry)
-            if intact and entry.get("source") == stamp and entry.get("meta") == signature:
-                result.skipped += 1
-                continue
-            work.append((track, key, source, stamp, signature, old if intact else None, entry is not None))
+            if intact and entry.get("source") == stamp:
+                if (not entry.get("sha256") and old == directory.joinpath(*relative_parts(track, layout))
+                        and entry.get("meta") == _signature(track, layout, art, legacy=True)):
+                    entry["meta"] = signature  # migrate the scan key, not ownership of the local file
+                if entry.get("meta") == signature:
+                    result.skipped += 1
+                    continue
+            work.append((track, key, source, stamp, signature, old if intact else None, entry))
         except (OSError, ValueError) as exc:
             result.failed.append((title, diagnostics.friendly_error(exc)))
 
@@ -409,8 +495,8 @@ def backup_device(device, directory, *, layout=DEFAULT_LAYOUT, report=lambda _: 
                                     folder=directory, value=space.human(needed), value2=space.human(free)))
 
     total_bytes, done_bytes = needed, 0
-    try:
-        for index, (track, key, source, stamp, signature, old, known) in enumerate(work, 1):
+    with _checkpoints(directory, manifest, previous, len(work)) as record:
+        for index, (track, key, source, stamp, signature, old, entry) in enumerate(work, 1):
             check(cancelled)
             title = track.title or source.name
             text = tr("备份 {index}/{n} · {title}", index=index, n=len(work), title=title)
@@ -423,7 +509,7 @@ def backup_device(device, directory, *, layout=DEFAULT_LAYOUT, report=lambda _: 
                     report(copied(text, index, len(work), base + written, total_bytes))
 
             destination = directory.joinpath(*relative_parts(track, layout))
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            inside(directory, destination.parent.relative_to(directory)).mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".classicdrop-",
                                              suffix=destination.suffix, delete=False) as handle:
                 temp = Path(handle.name)
@@ -439,9 +525,9 @@ def backup_device(device, directory, *, layout=DEFAULT_LAYOUT, report=lambda _: 
                         tagged = False
                     if not tagged:
                         result.untagged += 1
+                    digest = fingerprint(temp)
                     os.utime(temp, ns=(stamp[1], stamp[1]))
-                    same_place = old is not None and old == destination
-                    placed = _place(temp, destination, replace_ok=same_place)
+                    placed = _place(temp, destination, directory, old, entry)
                 except Cancelled:
                     raise
                 except (OSError, ValueError) as exc:
@@ -452,30 +538,27 @@ def backup_device(device, directory, *, layout=DEFAULT_LAYOUT, report=lambda _: 
                     continue
             finally:
                 temp.unlink(missing_ok=True)
-            if old is not None and old != placed:
+            if old != destination and old != placed and _owned(directory, old, entry):
                 try:
                     old.unlink()  # the previous copy of this file, untouched since: it moved
                     _remove_empty_parents(old, directory)
                 except OSError as exc:
                     diagnostics.log.info("未能移除旧的备份副本 %s：%s", old.name, exc)
             items[key] = {"path": placed.relative_to(directory).as_posix(), "source": stamp, "meta": signature,
-                          "file": _stamp(placed), "title": title}
-            if known:
+                          "file": _stamp(placed), "sha256": digest, "title": title}
+            record(key, items[key])
+            if entry is not None:
                 result.updated += 1
             else:
                 result.copied += 1
-            if index % _SAVE_EVERY == 0:
-                _save_manifest(directory, manifest)
         check(cancelled)
-        result.playlists = _write_playlists(device, directory, manifest, prefix, report)
-    finally:
-        _save_manifest(directory, manifest)
+        result.playlists = _write_playlists(device, directory, manifest, prefix, report, result.failed)
     diagnostics.log.info("备份 iPod：新复制 %d，更新 %d，未变 %d，歌单 %d，失败 %d",
                          result.copied, result.updated, result.skipped, result.playlists, len(result.failed))
     return result
 
 
-def _write_playlists(device, directory, manifest, prefix, report):
+def _write_playlists(device, directory, manifest, prefix, report, failed):
     """One .m3u8 per playlist, pointing at the copies by relative path. Returns how many were written or kept."""
     items = manifest["items"]
     saved = manifest["playlists"]
@@ -503,25 +586,26 @@ def _write_playlists(device, directory, manifest, prefix, report):
         entry = saved.get(key)
         old = _safe_entry(directory, entry) if entry else None
         try:
-            old_ours = old is not None and old.is_file() and fingerprint(old) == entry.get("sha256")
             destination = folder / (_component(playlist.name, "playlist") + ".m3u8")
-            if old_ours and entry.get("sha256") == digest and old == destination:
+            if old == destination and entry.get("sha256") == digest and _owned(directory, old, entry):
                 count += 1
                 continue
-            folder.mkdir(exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=folder, prefix=".classicdrop-", suffix=".m3u8", delete=False) as out:
-                temp = Path(out.name)
-                out.write(data)
-                out.flush()
-                system.flush_to_disk(out.fileno())
+            inside(directory, folder.name).mkdir(exist_ok=True)
+            out = tempfile.NamedTemporaryFile(dir=folder, prefix=".classicdrop-", suffix=".m3u8", delete=False)
+            temp = Path(out.name)
             try:
-                placed = _place(temp, destination, replace_ok=old_ours and old == destination)
+                with out:
+                    out.write(data)
+                    out.flush()
+                    system.flush_to_disk(out.fileno())
+                placed = _place(temp, destination, directory, old, entry)
             finally:
                 temp.unlink(missing_ok=True)
-            if old_ours and old != placed:
+            if old != destination and old != placed and _owned(directory, old, entry):
                 old.unlink(missing_ok=True)
             saved[key] = {"path": placed.relative_to(directory).as_posix(), "sha256": digest}
             count += 1
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             diagnostics.log.warning("写入歌单「%s」失败：%s", playlist.name, exc)
+            failed.append((playlist.name, diagnostics.friendly_error(exc)))
     return count

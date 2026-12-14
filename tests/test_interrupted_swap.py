@@ -83,6 +83,50 @@ class InterruptedLibrarySwapTests(unittest.TestCase):
             self.assertTrue((self.root / track.metadata.location).is_file())
         self.assertEqual(tr.transfer(after, [FIXTURES / "aac.m4a"], self.backups)[:2], (0, 1))
 
+    def damage_media(self):
+        rel, size, _ = json.loads((self.stage / "plan.json").read_bytes())["files"][0]
+        media = self.root / rel
+        media.write_bytes(bytes(size))
+        return media
+
+    def test_same_length_damage_does_not_publish_the_new_library_or_delete_the_file(self):
+        self.add_song_and_lose_power()
+        media = self.damage_media()
+        self.assertEqual(tr.repair_missing_database(self.root, self.backups), "back")
+        self.assertEqual((self.root / DB).read_bytes(), self.before)
+        with self.assertRaises(ValueError):
+            tr.recover_interrupted(Device.open(self.root), self.backups)
+        self.assertTrue(media.exists())
+        self.assertTrue((self.stage / "plan.json").exists())
+
+    def test_already_committed_recovery_verifies_media_before_cleanup(self):
+        self.add_song_and_lose_power()
+        self.assertEqual(tr.repair_missing_database(self.root, self.backups), "forward")
+        self.damage_media()
+        with self.assertRaises(ValueError):
+            tr.recover_interrupted(Device.open(self.root), self.backups)
+        self.assertTrue((self.stage / "plan.json").exists())
+
+    def test_stage_cleanup_removes_only_regular_system_files(self):
+        for name in (tr.STAGE, tr.LYRICS_STAGE, native_photos.PHOTO_STAGE):
+            folder = self.root / name
+            folder.mkdir(parents=True)
+            (folder / ".DS_Store").touch()
+            (folder / "._plan.json").touch()
+            unknown = folder / "private.txt"
+            unknown.write_bytes(b"private")
+            with self.assertRaises(ValueError):
+                tr.recover_interrupted(self.device, self.backups)
+            self.assertEqual(unknown.read_bytes(), b"private")
+            unknown.unlink()
+            directory = folder / "._not_a_file"
+            directory.mkdir()
+            with self.assertRaises(ValueError):
+                tr.recover_interrupted(self.device, self.backups)
+            directory.rmdir()
+            tr.recover_interrupted(self.device, self.backups)
+            self.assertFalse(folder.exists())
+
     def test_backup_is_written_back_when_the_staged_library_is_damaged(self):
         self.add_song_and_lose_power()
         (self.stage / "new.db").write_bytes(b"damaged")

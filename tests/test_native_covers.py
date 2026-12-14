@@ -173,10 +173,10 @@ class NativeCoverTests(unittest.TestCase):
         recover_interrupted(self.device, self.backups)
         self.assertEqual(self.art_files(), before)
         self.assertEqual(list((self.root / MUSIC).rglob("*.m4a")), [audio])
-        def after_commit(dev, backups):
+        def after_commit(dev, backups, **options):
             if (self.root / DB).read_bytes() != dev.original:
                 raise SystemExit
-            recover(dev, backups)
+            recover(dev, backups, **options)
         with patch("transfer.recover", side_effect=after_commit), self.assertRaises(SystemExit):
             self.send([second])
         self.device = Device.open(self.root)

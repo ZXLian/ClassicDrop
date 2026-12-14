@@ -78,6 +78,27 @@ class DuplicateDetectionAndTransferTests(unittest.TestCase):
             self.assertIn("MP3", dup.format_track_spec(by_key[s_same_alb.key].existing))
             self.assertIn("ALAC", dup.format_song_spec(s_same_alb))
 
+    def test_keep_both_does_not_rehash_the_already_reviewed_device_candidate(self):
+        from library import fingerprint
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            root = site / "ipod"
+            src = FIXTURES / "tone.mp3"
+            transfer(mock_device(root), [src], site / "backups")
+            dev = Device.open(root)
+            candidate = root / dev.library.snapshot.tracks[0].metadata.location
+            songs, errors = scan_inputs([src], {}, lambda _: None, lambda: False)
+            self.assertFalse(errors)
+            reviewed = {s.key: s for s in songs}
+            match, = dup.find_duplicates(dev, reviewed)
+            self.assertEqual(match.reason, "exact")
+            with patch("library.fingerprint", wraps=fingerprint) as digest:
+                result = transfer_with_duplicates(dev, reviewed, site / "backups",
+                                                  decisions={match.song_key: "keep_both"})
+            self.assertEqual(result[:3], (1, 0, 0))
+            self.assertNotIn(candidate, [call.args[0] for call in digest.call_args_list])
+            self.assertEqual(len(Device.open(root).library.snapshot.tracks), 2)
+
     def test_transfer_with_duplicates_skip_keep_both_and_replace_preserves_playlist_and_rating(self):
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()

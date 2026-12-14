@@ -610,6 +610,16 @@ class BackupRetentionAndUnverifiedGateTests(unittest.TestCase):
         self.assertGreaterEqual(col_w, needed_w)
         self.assertEqual(str(ui.nav.item("0", "values")[0]), "12777")
 
+    def test_destroy_cancels_app_polling_timers(self):
+        window = app.TkinterDnD.Tk()
+        window.withdraw()
+        ui = app.App(window, watch_devices=True)
+        timers = {timer for timer in window.tk.call("after", "info")
+                  if any(name in window.tk.call("after", "info", timer)[0] for name in ("_poll", "_watch_devices"))}
+        ui.window.destroy()
+        self.assertEqual(len(timers), 2)
+        self.assertTrue(timers.isdisjoint(window.tk.call("after", "info")))
+
     def test_cleanup_failure_after_final_batch_keeps_the_recovery_message(self):
         with TemporaryDirectory() as tmp:
             site = Path(tmp).resolve()

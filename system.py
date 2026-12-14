@@ -74,6 +74,17 @@ def junk_file(name):
     return name.startswith("._") or name == ".DS_Store"
 
 
+def stage_junk(path):
+    return junk_file(path.name) and stat.S_ISREG(path.lstat().st_mode)
+
+
+def clean_stage_junk(folder):
+    """Only Finder/AppleDouble files in an operation's private staging folder, never links or subdirectories."""
+    for path in folder.iterdir():
+        if stage_junk(path):
+            path.unlink(missing_ok=True)
+
+
 def open_folder(path):
     if WINDOWS:
         os.startfile(path)

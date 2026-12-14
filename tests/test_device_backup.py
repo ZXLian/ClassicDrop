@@ -1,13 +1,15 @@
 """Backing up an iPod's music, videos, podcasts and audiobooks to a computer folder (device_backup.py)."""
 import json
+import os
 import shutil
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from test_classicdrop import FIXTURES, Device, fingerprint, mock_device
-from test_native_covers import covered_m4a
+from test_native_covers import covered_m4a, picture
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4
 
@@ -15,7 +17,7 @@ import device_backup
 from device_backup import MANIFEST, backup_device
 from library import playlist_edit, reclassify_tracks
 from progress import Cancelled
-from transfer import transfer, update_library
+from transfer import apply_device_covers, transfer, update_library
 
 
 class DeviceBackupTests(unittest.TestCase):
@@ -125,6 +127,109 @@ class DeviceBackupTests(unittest.TestCase):
         self.assertEqual(fingerprint(tone), edited)
         self.assertNotEqual(edited, before_tone)
         self.assertTrue((self.out / "音乐" / "Tester" / "Sines" / "01 Tone 2.mp3").is_file())
+
+    def edit_tone(self, **changes):
+        snap = self.device.library.snapshot
+        self.save(replace(snap, tracks=tuple(replace(t, **changes) if t.track_id == self.tone.track_id else t
+                                             for t in snap.tracks)))
+
+    def test_same_stamp_edit_survives_in_place_update(self):
+        self.backup()
+        tone, = self.out.rglob("*.mp3")
+        stamp = tone.stat()
+        edited = tone.read_bytes()[:-4] + b"Mine"
+        tone.write_bytes(edited)
+        os.utime(tone, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.edit_tone(genre="Rock")
+        self.assertEqual(self.backup().updated, 1)
+        self.assertEqual(tone.read_bytes(), edited)
+        new, = (p for p in self.out.rglob("*.mp3") if p != tone)
+        self.assertEqual(str(MP3(new).tags["TCON"]), "Rock")
+        self.assertIn(new.name, (self.out / "歌单/跑步.m3u8").read_text(encoding="utf8"))
+        self.assertEqual(self.backup().skipped, 4)
+
+    def test_edit_during_copy_survives_move(self):
+        self.backup()
+        tone, = self.out.rglob("*.mp3")
+        self.edit_tone(title="New")
+        def edit(line):
+            if line.startswith("备份 1/1"):
+                tone.write_bytes(b"local edit")
+        self.assertEqual(self.backup(report=edit).updated, 1)
+        self.assertEqual(tone.read_bytes(), b"local edit")
+
+    def test_unverified_legacy_copy_is_not_overwritten(self):
+        self.backup()
+        tone, = self.out.rglob("*.mp3")
+        original = tone.read_bytes()
+        path = self.out / MANIFEST
+        data = json.loads(path.read_bytes())
+        import hashlib
+        art = device_backup._Artwork(self.device)
+        for track in self.device.library.snapshot.tracks:
+            key = self.device.backup_key + "|" + track.metadata.location.replace("\\", "/").casefold()
+            item = data["items"][key]
+            fields = [device_backup._details(track), "tree", bool(art.artwork_id(track))]
+            raw = json.dumps(fields, ensure_ascii=False, sort_keys=True).encode("utf8")
+            item["meta"] = hashlib.sha256(raw).hexdigest()
+            item.pop("sha256")
+        path.write_text(json.dumps(data), encoding="utf8")
+        self.assertEqual(self.backup().skipped, 4)
+        self.edit_tone(genre="Rock")
+        self.assertEqual(self.backup().updated, 1)
+        self.assertEqual(tone.read_bytes(), original)
+
+    def test_cover_change_and_reclassification_are_incremental_updates(self):
+        images = []
+        for color in ("red", "blue"):
+            apply_device_covers(self.device, {self.tone.track_id: picture(color)}, self.backups)
+            self.device = Device.open(self.root)
+            result = self.backup()
+            tone, = self.out.rglob("*.mp3")
+            images.append(MP3(tone).tags.getall("APIC")[0].data)
+        self.assertEqual(result.updated, 1)
+        self.assertNotEqual(*images)
+        self.save(reclassify_tracks(self.device.library.snapshot, [self.tone.track_id], "audiobook"))
+        self.assertEqual(self.backup().updated, 1)
+        self.assertFalse(tone.exists())
+        self.assertEqual(len(list((self.out / "有声书").rglob("*.mp3"))), 1)
+
+    def test_unchanged_scan_does_not_rehash_audio(self):
+        self.backup()
+        with patch.object(device_backup, "fingerprint", wraps=fingerprint) as digest:
+            self.assertEqual(self.backup().skipped, 4)
+        self.assertFalse(any(call.args[0].suffix.lower() in (".mp3", ".m4a", ".m4b")
+                             for call in digest.call_args_list))
+
+    def test_playlist_write_failure_is_reported(self):
+        (self.out / "歌单").touch()
+        result = self.backup()
+        self.assertEqual((result.playlists, result.copied), (0, 4))
+        self.assertEqual([name for name, _ in result.failed], ["跑步"])
+
+    def test_interrupted_compaction_replays_only_complete_checkpoints(self):
+        save = device_backup._save_manifest
+        def interrupt(directory, manifest):
+            if manifest["items"]:
+                raise OSError("interrupted")
+            save(directory, manifest)
+        with patch.object(device_backup, "_SAVE_EVERY", 2), \
+                patch.object(device_backup, "_save_manifest", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.backup()
+        pending, = self.out.glob("*.pending")
+        with pending.open("ab") as stream:
+            stream.write(b'{"incomplete"')
+        self.assertEqual(self.backup().skipped, 4)
+        self.assertFalse(pending.exists())
+        self.assertEqual(len(list(self.out.rglob("*.mp3"))), 1)
+
+    def test_checkpoints_do_not_rewrite_the_whole_manifest(self):
+        with patch.object(device_backup, "_SAVE_EVERY", 1), \
+                patch.object(device_backup, "_save_manifest", wraps=device_backup._save_manifest) as save:
+            self.assertEqual(self.backup().copied, 4)
+            self.assertLessEqual(save.call_count, 2)
+        self.assertEqual(self.backup().skipped, 4)
 
     def test_artwork_from_the_ipod_fills_a_copy_without_a_picture(self):
         location = next(t for t in self.device.library.snapshot.tracks if t.title == "晴天").metadata.location

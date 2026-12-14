@@ -167,6 +167,7 @@ class MusicRemovalTests(unittest.TestCase):
         stage = self.root / STAGE
         journal = json.loads((stage / "plan.json").read_bytes())
         self.assertEqual(len(list((stage / "removed").iterdir())), 2)
+        (stage / "removed" / ".DS_Store").touch()
         receipt = next(self.backups.rglob("delete-" + journal["receipt"] + ".json"))
         saved = receipt.read_bytes()
         receipt.write_bytes(saved + b" ")
@@ -177,6 +178,31 @@ class MusicRemovalTests(unittest.TestCase):
         recover_interrupted(self.device, self.backups)
         self.assertEqual({p: p.read_bytes() for p in original}, original)
         self.assertFalse(stage.exists())
+
+    def test_play_counts_swap_cut_recovers_only_the_verified_part(self):
+        from test_interrupted_swap import cut_power_in_swap
+        counts = self.db.parent / "Play Counts"
+        counts.write_bytes(positions(b"mhdp", 96, 16, (11, 22, 33)))
+        middle = self.device.library.snapshot.tracks[1].track_id
+        cut_power_in_swap(self, counts, lambda: self.run_write(remove_ids=[middle]))
+        self.refresh()
+        part = self.root / STAGE / "sidecar.part"
+        expected = positions(b"mhdp", 96, 16, (11, 33))
+        self.assertEqual(part.read_bytes(), expected)
+        part.write_bytes(b"corrupt")
+        with self.assertRaises(ValueError):
+            recover_interrupted(self.device, self.backups)
+        self.assertFalse(counts.exists())
+        part.write_bytes(expected)
+        counts.write_bytes(b"third party")
+        with self.assertRaises(ValueError):
+            recover_interrupted(self.device, self.backups)
+        self.assertEqual(counts.read_bytes(), b"third party")
+        counts.unlink()
+        recover_interrupted(self.device, self.backups)
+        recover_interrupted(self.device, self.backups)
+        self.assertEqual(counts.read_bytes(), expected)
+        self.assertFalse((self.root / STAGE).exists())
 
     def test_after_commit_finish_cleanup_resume_empty_and_reimport(self):
         tracks = self.device.library.snapshot.tracks

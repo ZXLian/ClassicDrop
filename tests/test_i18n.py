@@ -265,7 +265,10 @@ class EnglishWindows(unittest.TestCase):
             self.assertTrue(dialog._librivox_mode())
             self.window.update()
             self.assertEqual(self.chinese(texts(dialog)), [])
+            timer = dialog.timer
             dialog.destroy()
+            self.assertNotIn(timer, self.window.tk.call("after", "info"))
+            self.assertTrue(dialog.cancelled.is_set())
 
     def test_switching_the_language_builds_the_window_again(self):
         ui = self.ui

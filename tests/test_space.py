@@ -136,6 +136,49 @@ class BatchedSend(unittest.TestCase):
         self.assertTrue(any(getattr(line, "cancellable", False) and line.startswith("第 2/3 批") for line in lines))
         self.assertFalse(any(getattr(line, "cancellable", False) and line.startswith("第 1/3 批") for line in lines))
 
+    def test_skipped_existing_tracks_keep_their_positions_across_batches(self):
+        existing = {k: self.reviewed[k] for k in self.keys[1::2]}
+        tr.transfer_with_duplicates(self.device, existing, self.backups)
+        self.device = Device.open(self.root)
+        ids = {k: t.track_id for k, t in zip(existing, self.device.library.snapshot.tracks, strict=True)}
+        with patch.object(tr, "send_batches", return_value=((0,), (1, 2))):
+            tr.transfer_with_duplicates(self.device, self.reviewed, self.backups, new_playlist_name="按序",
+                                        decisions=dict.fromkeys(ids, "skip"), match_existing=ids)
+        snap = Device.open(self.root).library.snapshot
+        by_id = {t.track_id: t.title for t in snap.tracks}
+        self.assertEqual([by_id[i] for i in snap.playlists[0].track_ids], [f"歌 {i}" for i in range(5)])
+
+    def test_skips_respect_failed_keys_and_an_all_skipped_playlist(self):
+        existing = {k: self.reviewed[k] for k in self.keys[1::2]}
+        tr.transfer_with_duplicates(self.device, existing, self.backups)
+        self.device = Device.open(self.root)
+        ids = {k: t.track_id for k, t in zip(existing, self.device.library.snapshot.tracks, strict=True)}
+        options = dict(decisions=dict.fromkeys(ids, "skip"), match_existing=ids)
+        reverse = dict(reversed(list(existing.items())))
+        result = tr.transfer_with_duplicates(self.device, reverse, self.backups, new_playlist_name="重复", **options)
+        self.assertEqual(result[:3], (0, 2, 0))
+        self.device = Device.open(self.root)
+        self.keys[0].unlink()
+        failed = []
+        result = tr.transfer_with_duplicates(self.device, self.reviewed, self.backups,
+                                             new_playlist_name="混合", failed_out=failed, **options)
+        self.assertEqual(result[:3], (2, 2, 0))
+        self.assertEqual([key for key, _, _ in failed], self.keys[:1])
+        snap = Device.open(self.root).library.snapshot
+        by_id = {t.track_id: t.title for t in snap.tracks}
+        playlists = {p.name: [by_id[i] for i in p.track_ids] for p in snap.playlists}
+        self.assertEqual(playlists["重复"], ["歌 3", "歌 1"])
+        self.assertEqual(playlists["混合"], [f"歌 {i}" for i in range(1, 5)])
+
+    def test_full_temp_disk_stops_preparation_without_blame_on_sources(self):
+        failed = []
+        with patch("audio_convert._convert", side_effect=OSError(errno.ENOSPC, "full")) as convert:
+            with self.assertRaisesRegex(space.NoSpaceError, "电脑临时文件夹"):
+                self.send(failed_out=failed)
+        convert.assert_called_once()
+        self.assertEqual(failed, [])
+        self.assertEqual(Device.open(self.root).library.snapshot.tracks, ())
+
     def test_cancelling_a_later_batch_keeps_the_batches_already_on_the_ipod(self):
         lines = []
         stop = lambda: any(line.startswith("第 2/3 批") for line in lines)
@@ -196,6 +239,37 @@ class BatchedSend(unittest.TestCase):
 
 
 class SendWindow(unittest.TestCase):
+    def test_pending_cleanup_is_not_reported_as_failure_in_the_next_batch(self):
+        import app
+        from test_partial_transfer import _make_window, _settle
+        with TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            dev = mock_device(site / "ipod", model="MC293")
+            reviewed = songs_in(site, 3)
+            window = _make_window(self)
+            ui = app.App(window)
+            ui.device = dev
+            ui.pending = dict(reviewed)
+            real = tr.recover
+
+            def fail_after_commit(device, backups, **options):
+                if (device.root / tr.STAGE / "plan.json").is_file():
+                    raise OSError("cleanup")
+                return real(device, backups, **options)
+
+            with patch.object(app, "BACKUPS", site / "backups"), \
+                    patch.object(tr, "recover", side_effect=fail_after_commit), \
+                    patch.object(tr, "send_batches", return_value=((0,), (1,), (2,))):
+                ui._execute_send(dev, reviewed, None)
+                _settle(self, window, ui)
+            self.assertEqual(list(ui.pending), list(reviewed)[1:])
+            self.assertTrue(tr.has_pending_recovery(dev.root))
+            message = ui.transfer_panel.detail["text"]
+            self.assertIn("恢复中断操作", message)
+            self.assertNotIn("第 2/3 批出错", message)
+            self.assertNotIn("可以安全弹出设备", message)
+            self.assertFalse(ui.transfer_panel.eject_button.winfo_manager())
+
     def test_the_window_says_which_batches_went_in_and_keeps_the_rest_queued(self):
         import app
         from test_partial_transfer import _make_window, _settle
