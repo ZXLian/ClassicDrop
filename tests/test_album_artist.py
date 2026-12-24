@@ -1,5 +1,7 @@
 """One album whose songs name featured artists differently must stay one album on the iPod, in track order."""
+import gc
 import shutil
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -11,8 +13,8 @@ from mutagen.mp3 import MP3
 
 from test_classicdrop import FIXTURES, Device, mock_device
 from iPodDB.library import Track, TrackMetadata
-from library import (album_artist_fills, album_artist_suggestion, lead_artist, led_by, split_albums,
-                     with_album_artist)
+from library import (album_artist_fills, album_artist_suggestion, album_mates, lead_artist, led_by, one_release,
+                     split_albums, with_album_artist)
 from transfer import transfer, update_library
 
 
@@ -69,6 +71,34 @@ class Rules(unittest.TestCase):
         self.assertEqual(album_artist_fills([song(-1, "A feat. C")], on_ipod), {-1: "A"})
         self.assertEqual(album_artist_fills([song(-1, "Q")], on_ipod), {})
         self.assertEqual(album_artist_fills([song(-1, "A/B")], [song(1, "A")]), {-1: "A"})
+
+    def test_a_same_named_album_by_someone_else_or_another_release_is_left_alone(self):
+        queen = [song(1, "Queen", "Greatest Hits", number=1), song(2, "Queen feat. David Bowie", "Greatest Hits", number=2)]
+        abba = [song(3, "ABBA", "Greatest Hits", album_artist="ABBA", number=1), song(4, "ABBA", "Greatest Hits", number=2)]
+        self.assertEqual([t.track_id for t in album_mates(queen + abba, queen[:1])], [1, 2])
+        self.assertEqual([t.track_id for t in album_mates(queen + abba, abba[1:])], [3, 4])
+        # AC/DC's album artist and an "AC/DC feat." song are one album; the selection counts without an album name.
+        acdc = [song(5, "AC/DC", "Live", album_artist="AC/DC"), song(6, "AC/DC feat. X", "Live"), song(7, "X", "")]
+        self.assertEqual([t.track_id for t in album_mates(acdc, [acdc[1], acdc[2]])], [5, 6, 7])
+
+        # One "Greatest Hits" by an artist and another by their band: the track numbers repeat.
+        solo = [song(11, "Bob Marley", "Greatest Hits", number=1), song(12, "Bob Marley", "Greatest Hits", number=2)]
+        band = [song(-1, "Bob Marley & The Wailers", "Greatest Hits", number=1),
+                song(-2, "Bob Marley & The Wailers", "Greatest Hits", number=2)]
+        self.assertFalse(one_release(solo + band))
+        self.assertEqual(album_artist_fills(band, solo, include_existing=True), {})
+        self.assertEqual(split_albums(solo + band), {})
+        # Filling the new release's own lead would still list it with the old one, so it is left too...
+        deluxe = [song(-1, "Bob Marley", "Greatest Hits", number=1), song(-2, "Bob Marley feat. X", "Greatest Hits", number=2)]
+        self.assertEqual(album_artist_fills(deluxe, solo, include_existing=True), {})
+        # ...but a new release with a lead of its own is kept together, without touching the songs on the iPod.
+        featured = [band[0], song(-2, "Bob Marley & The Wailers feat. X", "Greatest Hits", number=2)]
+        self.assertEqual(album_artist_fills(featured, solo, include_existing=True),
+                         {-1: "Bob Marley & The Wailers", -2: "Bob Marley & The Wailers"})
+        # A song joining its own album is still filled, with the existing songs.
+        joining = [song(-3, "Bob Marley feat. X", "Greatest Hits", number=3)]
+        self.assertEqual(album_artist_fills(joining, solo, include_existing=True),
+                         {-3: "Bob Marley", 11: "Bob Marley", 12: "Bob Marley"})
 
     def test_with_album_artist_checks_the_name(self):
         snap = replace(self.snapshot(), tracks=(song(1, "A"),))
@@ -141,6 +171,40 @@ class OnTheIpod(unittest.TestCase):
         rows = self.album()
         self.assertEqual(len({album_id for _, _, album_id in rows}), 1)
         self.assertEqual(split_albums(self.device.library.snapshot.tracks), {})
+
+    def test_set_album_artist_leaves_a_same_named_album_by_someone_else(self):
+        import app
+        files = [self.tagged(1, "Queen", "Greatest Hits"), self.tagged(2, "Queen/David Bowie", "Greatest Hits"),
+                 self.tagged(1, "ABBA", "Greatest Hits", album_artist="ABBA"), self.tagged(2, "ABBA", "Greatest Hits")]
+        with patch("library.album_artist_fills", return_value={}):
+            transfer(self.device, files, self.backups)
+        device = Device.open(self.root)
+        window = app.TkinterDnD.Tk()
+
+        def cleanup():
+            for timer in window.tk.call("after", "info"):
+                window.tk.call("after", "cancel", timer)
+            if window.winfo_exists():
+                window.destroy()
+            gc.collect()
+        self.addCleanup(cleanup)
+        ui = app.App(window, check_updates=False)
+        window.geometry("960x620+28000+28000")
+        ui.device = device
+        queen = next(t for t in device.library.snapshot.tracks if t.artist == "Queen")
+        with patch.object(app, "BACKUPS", self.backups), patch.object(ui, "selected", return_value=[queen]), \
+                patch.object(app.simpledialog, "askstring", return_value="Queen") as asked, \
+                patch.object(app.messagebox, "showerror") as error:
+            ui._set_album_artist()
+            end = time.monotonic() + 20
+            while (ui.busy or ui.device is device) and time.monotonic() < end:
+                window.update()
+                time.sleep(0.01)
+            error.assert_not_called()
+        self.assertIn("共 2 首", asked.call_args.args[1])
+        # The two Queen songs are joined; ABBA's songs keep what they had (one tagged, one not).
+        self.assertEqual(sorted((t.artist, t.album_artist) for t in Device.open(self.root).library.snapshot.tracks),
+                         [("ABBA", ""), ("ABBA", "ABBA"), ("Queen", "Queen"), ("Queen/David Bowie", "Queen")])
 
 
 if __name__ == "__main__":

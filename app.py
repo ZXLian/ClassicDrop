@@ -43,7 +43,8 @@ import theme
 from library import (CDB, DB, SD, UNSIGNABLE_REASONS, Device, MediaType, PlaylistKind, editable_playlist,
                      inside, is_audiobook, is_managed_media, is_music, is_podcast, is_video, listening,
                      move_playlist_entries, playlist_edit, readonly_explanation, readonly_log_detail, readonly_message,
-                     shuffle_issue_lines, album_artist_suggestion, split_albums, with_album_artist,
+                     shuffle_issue_lines, album_artist_suggestion, album_mates, one_release, split_albums,
+                     with_album_artist,
                      reclassify_tracks, rename_device, rename_playlist)
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_MODES, read_embedded_lyrics, supports_embedded_lyrics)
 from native_covers import COVER_MODES, DEFAULT_COVER_MODE, device_covers, load_cover, square_cover
@@ -2672,11 +2673,14 @@ class App(RatingMixin):
         dev, selected = self.device, self.selected()
         if self.busy or not dev or not dev.writable or self.view == "queue" or not selected:
             return
-        # The whole album, wherever the iPod has split it, and any selected song without an album name.
-        albums = {t.album.strip().casefold() for t in selected if t.album.strip()}
-        chosen = {t.track_id for t in selected}
-        tracks = [t for t in dev.library.snapshot.tracks if is_music(t)
-                  and (t.album.strip().casefold() in albums or (t.track_id in chosen and not t.album.strip()))]
+        # The whole album, wherever the iPod has split it, but not a same-named album by someone else.
+        tracks = album_mates(dev.library.snapshot.tracks, selected)
+        note = ""
+        if not one_release(tracks):
+            # Repeated track numbers: same-named albums by this artist that are different releases.
+            chosen = {t.track_id for t in selected}
+            tracks = [t for t in tracks if t.track_id in chosen]
+            note = tr("同名的专辑里有重复的音轨号，可能是不同的版本，这次只修改选中的歌曲。") + "\n\n"
         current = {t.album_artist for t in tracks if t.album_artist}
         initial = next(iter(current)) if len(current) == 1 else album_artist_suggestion(tracks)[0]
         artists = sorted({t.artist for t in tracks if t.artist})
@@ -2685,8 +2689,8 @@ class App(RatingMixin):
         album = names[0] if len(names) == 1 else tr("{n} 张专辑", n=len(names))
         name = simpledialog.askstring(
             tr("设置专辑艺术家"),
-            tr("「{album}」共 {n} 首，歌手：{artists}\n\n专辑艺术家相同的歌，在 iPod 上算同一张专辑并按音轨号排列。将它们的专辑艺术家设为：",
-               album=album, n=len(tracks), artists=shown or tr("未知")),
+            note + tr("「{album}」共 {n} 首，歌手：{artists}\n\n专辑艺术家相同的歌，在 iPod 上算同一张专辑并按音轨号排列。将它们的专辑艺术家设为：",
+                      album=album, n=len(tracks), artists=shown or tr("未知")),
             initialvalue=initial, parent=self.window)
         if name is None:
             return

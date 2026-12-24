@@ -1472,6 +1472,7 @@ CATALOG = {
     "请输入一行内、不超过 255 个字符的专辑艺术家。": "Enter an album artist on one line, up to 255 characters.",
     "{n} 张专辑": {"one": "{n} album", "other": "{n} albums"},
     "设置专辑艺术家": "Set Album Artist",
+    "同名的专辑里有重复的音轨号，可能是不同的版本，这次只修改选中的歌曲。": "Albums of this name repeat track numbers and may be different releases, so only the selected songs are changed.",
     "「{album}」共 {n} 首，歌手：{artists}\n\n专辑艺术家相同的歌，在 iPod 上算同一张专辑并按音轨号排列。将它们的专辑艺术家设为：": {"one": "“{album}”: {n} song, by {artists}\n\nSongs with the same album artist are one album on the iPod, listed in track order. Set their album artist to:", "other": "“{album}”: {n} songs, by {artists}\n\nSongs with the same album artist are one album on the iPod, listed in track order. Set their album artist to:"},
     "已设置 {n} 首歌曲的专辑艺术家。": {"one": "Set the album artist of {n} song.", "other": "Set the album artist of {n} songs."},
     "\n\n以下专辑的歌手没有共同的主歌手，没有自动处理。需要的话，选中其中的歌曲后右键「设置专辑艺术家…」：\n{albums}": "\n\nThese albums have no lead artist shared by all their songs, so they were left alone. To join one, select its songs, right-click and choose “Set Album Artist…”:\n{albums}",

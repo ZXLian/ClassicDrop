@@ -1344,37 +1344,85 @@ def _album_key(track):
     return track.album.strip().casefold()
 
 
+def _lead_key(track):
+    """Who the song's album is by, as its lead artist: "AC" for album artist "AC/DC" and for "AC/DC feat. X" alike."""
+    return lead_artist(track.album_artist or track.artist).casefold()
+
+
+def one_release(tracks):
+    """False when two of the songs share a disc and track number: albums of one name that are different releases,
+    such as one "Greatest Hits" by an artist and another by their band."""
+    places = set()
+    for track in tracks:
+        if track.track_number:
+            place = (track.metadata.disc_number or 1, track.track_number)
+            if place in places:
+                return False
+            places.add(place)
+    return True
+
+
+def album_mates(tracks, selected):
+    """The music among tracks that belongs to the selected songs' album, wherever the iPod has split it.
+
+    That is the same album name and the same lead artist (of the album artist, else of the song's artist), so a
+    same-named album by someone else, or one tagged with another album artist, is left out. Selected songs always
+    count, with or without an album name.
+    """
+    names = {_album_key(t) for t in selected if t.album.strip()}
+    leads = {_lead_key(t) for t in selected}
+    chosen = {t.track_id for t in selected}
+    return [t for t in tracks if is_music(t) and (t.track_id in chosen
+                                                  or (_album_key(t) in names and _lead_key(t) in leads))]
+
+
 def split_albums(tracks):
-    """Albums split by missing tags, never two explicitly different album artists."""
+    """Albums split by missing tags, never two explicitly different album artists or two releases."""
     by_album = defaultdict(list)
     for track in tracks:
         if is_music(track) and track.album.strip():
             by_album[_album_key(track)].append(track)
     return {members[0].album: tuple(members) for members in by_album.values()
             if len({t.album_artist or t.artist for t in members}) > 1
-            and len({t.album_artist for t in members if t.album_artist}) <= 1}
+            and len({t.album_artist for t in members if t.album_artist}) <= 1
+            and one_release(members)}
 
 
 def album_artist_fills(new_tracks, existing=(), *, include_existing=False):
-    """Fill only missing tags on albums touched by the incoming music and with a single clear lead."""
+    """Fill only missing tags on albums touched by the incoming music and with a single clear lead.
+
+    Albums are matched by name, so a same-named album already on the iPod is joined only while the track numbers
+    show one release. A different release is left alone, and the incoming songs are filled only when that can't
+    file them under it.
+    """
     groups = defaultdict(list)
     for track in new_tracks:
         if is_music(track) and track.album.strip():
             groups[_album_key(track)].append(track)
     if not groups:
         return {}
-    incoming = {t.track_id for album in groups.values() for t in album}
+    others = defaultdict(list)
     for track in existing:
         if is_music(track) and _album_key(track) in groups:
-            groups[_album_key(track)].append(track)
+            others[_album_key(track)].append(track)
     fills = {}
-    for album in groups.values():
+    for key, incoming in groups.items():
+        album = incoming + others[key]
+        apart = not one_release(album)
+        if apart:
+            if not one_release(incoming):
+                continue  # two versions of one song in the send itself: nothing to go by
+            album = incoming
         if not any(t.album_artist for t in album) and len({t.artist for t in album}) < 2:
             continue
         name, certain = album_artist_suggestion(album)
-        if certain and all(t.album_artist or led_by(t.artist, name) for t in album):
-            fills.update((t.track_id, name) for t in album
-                         if not t.album_artist and (include_existing or t.track_id in incoming))
+        if not certain or not all(t.album_artist or led_by(t.artist, name) for t in album):
+            continue
+        if apart and name.strip().casefold() in {(t.album_artist or t.artist).strip().casefold() for t in others[key]}:
+            continue  # the iPod would list these songs with the other release
+        ids = {t.track_id for t in incoming}
+        fills.update((t.track_id, name) for t in album
+                     if not t.album_artist and (include_existing or t.track_id in ids))
     return fills
 
 
