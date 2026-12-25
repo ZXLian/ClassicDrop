@@ -537,8 +537,142 @@ def _itunessd_locations(device):
     return {rel.replace("\\", "/").casefold() for rel in shuffle_db.parse_itunessd(sd.read_bytes())}
 
 
-def recover(device, backups=None, *, verified_files=()):
-    """Under the device lock, settle an interrupted batch against the actual DB."""
+class _DamagedJournal(ValueError):
+    """plan.json can't be read as the journal this program writes, typically after a write that never fully
+    reached the iPod's disk. Writes stay blocked until 恢复中断操作 settles it (see _rebuild_journal)."""
+
+    def __init__(self, raw):
+        super().__init__(tr("iPod 上的中断写入记录已损坏，暂时不能写入。请点「工具与备份 → 恢复中断操作」处理。"))
+        self.raw = raw
+
+
+def _read_journal(journal):
+    raw = journal.read_bytes()
+    try:
+        plan = json.loads(raw.decode("utf8"))
+    except ValueError:  # UnicodeDecodeError and JSONDecodeError alike
+        raise _DamagedJournal(raw) from None
+    if not isinstance(plan, dict) or not isinstance(plan.get("before"), str) or not isinstance(plan.get("after"), str):
+        raise _DamagedJournal(raw)
+    return plan
+
+
+def _journal_damaged(device):
+    journal = _stage_file(device, "plan.json")
+    try:
+        if journal.is_file() and journal.stat().st_size <= 32 * 1024 * 1024:
+            _read_journal(journal)
+    except _DamagedJournal:
+        return True
+    return False
+
+
+def _write_journal(device, plan):
+    raw = json.dumps(plan).encode()
+    temp = _stage_file(device, "plan.tmp")
+    temp.unlink(missing_ok=True)
+    write_file(temp, raw)
+    if fingerprint(temp) != hashlib.sha256(raw).hexdigest():
+        raise OSError(tr("中断记录写入校验失败。"))
+    os.replace(temp, _stage_file(device, "plan.json"))
+
+
+# json.dumps writes a journal's version and library hashes first, so they survive the loss of its later bytes.
+_JOURNAL_HEAD = re.compile(rb'\{"version": ([123]), "before": "([0-9a-f]{64})", "after": "([0-9a-f]{64})"')
+_JOURNAL_RECEIPT = re.compile(rb'"receipt": "([0-9a-f]{64})"')
+
+
+def _cannot_rebuild():
+    return ValueError(tr("iPod 上的中断写入记录已损坏，无法自动处理，已保留现场。请点右下角「反馈」把运行日志发给开发者。"))
+
+
+def _salvaged_receipt(backup_dir, kind, before, after, raw):
+    """The digest of this batch's receipt on the PC: as far as the journal still shows it, else the only receipt
+    of that kind in the batch's backup folder recorded for the same libraries before and after."""
+    found = _JOURNAL_RECEIPT.search(raw)
+    if found:
+        return found[1].decode()
+    matches = []
+    for path in sorted(backup_dir.glob(f"{kind}-*.json")) if backup_dir.is_dir() else ():
+        try:
+            data = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and (data.get("before"), data.get("after")) == (before, after):
+            matches.append(path.stem.split("-", 1)[1])
+    if len(matches) != 1:
+        raise _cannot_rebuild()
+    return matches[0]
+
+
+def _staged_additions(device, after):
+    """[rel, size, sha] of the new media of an uncommitted batch, from the library it staged as new.db."""
+    staged = _stage_file(device, "new.db")
+    if not staged.is_file() or fingerprint(staged) != after:
+        return []  # nothing to tell them by: they stay, unlisted, rather than risk another file
+    live = {t.metadata.location.replace("\\", "/").casefold() for t in device.library.snapshot.tracks}
+    files = []
+    for track in IPodLibrary(staged.read_bytes()).snapshot.tracks:
+        rel = (track.metadata.location or "").replace("\\", "/")
+        path = inside(device.root, rel) if NEW_FILE.fullmatch(rel) else None
+        if path is not None and rel.casefold() not in live and path.is_file():
+            files.append([rel, path.stat().st_size, fingerprint(path)])
+    return files
+
+
+def _rebuild_journal(device, backups, raw):
+    """Settle a damaged journal: rebuild it from what it still shows and the PC backups, or stop unchanged.
+
+    The journal begins with its version and the hashes of the library before and after the batch. With the
+    library on the iPod matching one of them, the rest comes from the PC backup of that batch (its receipt for
+    deletions and covers) or from the library the batch staged. The damaged journal is kept with that backup.
+    Devices with companion databases (shuffle, nano 5th-7th gen) record those only in the journal, so their
+    damaged journals are not rebuilt. Returns the rebuilt plan, which is also written as plan.json.
+    """
+    head = _JOURNAL_HEAD.match(raw)
+    if (backups is None or head is None or device.synthesized_db or device.shuffle_version or device.uses_sqlite
+            or device.is_cdb):
+        raise _cannot_rebuild()
+    version, before, after = int(head[1]), head[2].decode(), head[3].decode()
+    live = inside(device.root, device.db_relative)
+    current = fingerprint(live) if live.is_file() else None
+    committed = current == after
+    if not committed and (current != before or current != device.version):
+        raise _cannot_rebuild()
+    backup_dir = Path(backups) / device.backup_key / before[:20]
+    digest = hashlib.sha256(raw).hexdigest()
+    backup_bytes(backup_dir / f"plan-damaged-{digest}.json", raw, digest)
+    plan = dict(version=version, before=before, after=after)
+    if version == 2:
+        plan["receipt"] = _salvaged_receipt(backup_dir, "delete", before, after, raw)
+    else:
+        if version == 3:
+            plan["receipt"] = _salvaged_receipt(backup_dir, "covers", before, after, raw)
+            try:
+                receipt = json.loads((backup_dir / f"covers-{plan['receipt']}.json").read_bytes())
+                plan["files"] = receipt["files"]
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise _cannot_rebuild() from exc
+        else:
+            plan["files"] = [] if committed else _staged_additions(device, after)
+        counts = inside(device.root, PLAY_COUNTS)
+        if committed and counts.is_file():
+            # The batch merged the Play Counts it backed up; retire them as the commit would have.
+            sha = fingerprint(counts)
+            if (backup_dir / f"Play Counts-{sha}").is_file():
+                plan["counts"] = sha
+    _write_journal(device, plan)
+    diagnostics.log.warning("中断写入记录已损坏（%d 字节），已按%s的曲库重建（第 %d 类）；原记录保存在电脑备份中",
+                            len(raw), "写入后" if committed else "写入前", version)
+    return plan
+
+
+def recover(device, backups=None, *, verified_files=(), known_plan=None, settle_damaged=False):
+    """Under the device lock, settle an interrupted batch against the actual DB.
+
+    known_plan is the journal the caller just wrote, used if the copy on the iPod reads back damaged.
+    settle_damaged lets an explicit 恢复中断操作 rebuild a damaged journal; other writes stop with a message.
+    """
     folder = inside(device.root, STAGE)
     if not folder.exists():
         return
@@ -547,7 +681,17 @@ def recover(device, backups=None, *, verified_files=()):
     if journal.exists():
         if journal.stat().st_size > 32 * 1024 * 1024:
             raise ValueError(tr("中断记录超出可读取范围。"))
-        plan = json.loads(journal.read_text(encoding="utf8"))
+        try:
+            plan = _read_journal(journal)
+        except _DamagedJournal as damaged:
+            if known_plan is not None:
+                plan = json.loads(json.dumps(known_plan))  # as it would read back
+                diagnostics.log.warning("刚写入的中断记录读回时已损坏，按内存中的记录处理")
+                _write_journal(device, plan)
+            elif settle_damaged:
+                plan = _rebuild_journal(device, backups, damaged.raw)
+            else:
+                raise
     deletion = plan is not None and plan.get("version") == 2
     covers = plan is not None and plan.get("version") == 3
     extras = plan.get("extras") if plan is not None else None
@@ -715,12 +859,18 @@ def recover_interrupted(device, backups=None, report=lambda _: None):
             # The lock holds iTunesSD on a shuffle without an iTunesDB, and rolling back may have to replace
             # that very file, which Windows refuses while it is open. iTunesLock stays exclusive.
             release_database()
-        recover(device, backups)
+        damaged = _journal_damaged(device)
+        recover(device, backups, settle_damaged=True)
         if incomplete_shuffle:
             return None
         recover_lyrics(device, backups)
         recover_photos(device, backups)
-        note = _retire_legacy_replace_journal(device, backups)
+        check = (tr("在「此电脑」里右键 iPod → 属性 → 工具 → 检查") if system.WINDOWS
+                 else tr("在「磁盘工具」里选中 iPod → 急救"))
+        notes = [tr("iPod 上的中断写入记录已损坏，已根据电脑上的备份处理完毕。这通常是写入时断开了连接，"
+                    "也可能是 iPod 的磁盘有问题，建议检查一下磁盘（{check}）。", check=check)
+                 if damaged else None, _retire_legacy_replace_journal(device, backups)]
+        note = "\n\n".join(n for n in notes if n) or None
     # Resume any interrupted multi-phase duplicate replacement batch after low-level stages are settled.
     journal = inside(device.root, REPLACE_JOURNAL)
     if journal.is_file():
@@ -1040,7 +1190,7 @@ def _commit_stage(device, backups, database, new_hash, backup, plan, receipt, ad
     if removed:
         report(tr("曲库已提交，正在更新播放记录并释放存储空间…"))
     try:
-        recover(device, backups, verified_files=tuple(plan.get("files", ())))
+        recover(device, backups, verified_files=tuple(plan.get("files", ())), known_plan=plan)
     except (OSError, ValueError) as exc:
         raise _CommitPending(tr("曲库已写入，暂存记录尚未处理完。请刷新后点「恢复中断操作」。\n{exc}", exc=exc)) from exc
 
