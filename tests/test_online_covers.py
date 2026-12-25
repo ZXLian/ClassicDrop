@@ -662,44 +662,12 @@ class OnlineCoverUITests(unittest.TestCase):
                 if batch.winfo_exists():
                     batch.cancel()
 
-    def test_support_footer_link_dialog_qr_and_cover_region_settings(self):
+    def test_cover_region_settings_persist_and_apply_dark_mode(self):
         with TemporaryDirectory() as tmp:
             settings_path = Path(tmp) / "settings.json"
             window = self.make_window()
             ui = app.App(window, settings=settings_path)
             window.update()
-
-            # Footer support entry exists and opens a centered single-instance modal with the bundled QR.
-            self.assertEqual(ui.support_link.cget("text"), "请我喝一杯")
-            ui.open_support()
-            window.update()
-            dlg = ui.support_dialog
-            self.assertIsNotNone(dlg)
-            self.assertTrue(dlg.winfo_exists())
-            self.assertIsNotNone(dlg._qr_photo)
-            # Re-opening while visible keeps the existing instance.
-            ui.open_support()
-            self.assertIs(ui.support_dialog, dlg)
-
-            # Collect all text labels and verify tier copy + white QR quiet zone.
-            texts = []
-            white_cards = 0
-            def walk(widget):
-                nonlocal white_cards
-                if isinstance(widget, app.tk.Frame) and widget.cget("bg").lower() == "#ffffff":
-                    white_cards += 1
-                if isinstance(widget, app.tk.Label):
-                    texts.append(widget.cget("text"))
-                for child in widget.winfo_children():
-                    walk(child)
-            walk(dlg)
-            joined = " ".join(texts)
-            for token in ("中杯", "¥3", "大杯", "¥6", "超大杯", "¥12", "微信"):
-                self.assertIn(token, joined)
-            self.assertGreaterEqual(white_cards, 1)
-            ui.close_support()
-            window.update()
-            self.assertIsNone(ui.support_dialog)
 
             # Cover region persists across App reloads (normalizing uk -> gb).
             ui.set_cover_region("uk")
@@ -710,21 +678,9 @@ class OnlineCoverUITests(unittest.TestCase):
             window2 = self.make_window()
             ui2 = app.App(window2, settings=settings_path)
             self.assertEqual(ui2.cover_region, "gb")
-            # Dark mode still renders a pure-white QR card behind the QR code.
             ui2.set_theme("dark")
-            ui2.open_support()
             window2.update()
-            dark_white_cards = 0
-            def walk_dark(widget):
-                nonlocal dark_white_cards
-                if isinstance(widget, app.tk.Frame) and widget.cget("bg").lower() == "#ffffff":
-                    dark_white_cards += 1
-                for child in widget.winfo_children():
-                    walk_dark(child)
-            walk_dark(ui2.support_dialog)
-            self.assertGreaterEqual(dark_white_cards, 1)
-            self.assertIsNotNone(ui2.support_dialog._qr_photo)
-            ui2.close_support()
+            self.assertEqual(ui2.cover_region, "gb")
 
 
 if __name__ == "__main__":

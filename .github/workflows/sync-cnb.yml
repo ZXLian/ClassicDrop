@@ -31,12 +31,12 @@ concurrency:
 
 jobs:
   sync:
-    if: ${{ github.repository == 'pretenderlu/ClassicDrop' }}
+    if: ${{ github.repository == 'ZXLian/ClassicDrop' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       CNB_TOKEN: ${{ secrets.CNB }}
-      CNB_REPO: pretenderlu/ClassicDrop
+      CNB_REPO: ZXLian/ClassicDrop
     steps:
       - name: Check CNB token
         id: check

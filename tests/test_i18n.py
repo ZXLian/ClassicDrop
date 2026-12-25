@@ -50,7 +50,7 @@ class Catalog(unittest.TestCase):
                   "music_import": ["DRM_AUDIO_MESSAGE"], "native_covers": ["COVER_MODES"],
                   "device_backup": ["LAYOUTS", "CATEGORY_FOLDERS"],
                   "native_photos": ["PHOTO_FILETYPES"], "online_covers": ["COVER_REGIONS"],
-                  "podcast_dialog": ["SOURCES"], "progress": ["BATCH_PREFIX"], "dialogs": ["SUPPORT_TIERS"],
+                  "podcast_dialog": ["SOURCES"], "progress": ["BATCH_PREFIX"],
                   "theme": ["THEMES"],
                   "video_convert": ["VIDEO_KINDS", "VIDEO_MODE_LABELS", "VIDEO_FIT_MODES", "SUBTITLE_SIZES",
                                     "_WINDOWS_FONTS", "_MAC_FONTS", "_LINUX_FONTS"]}

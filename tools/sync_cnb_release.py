@@ -301,8 +301,8 @@ def main(argv=None):
     cnb_token = os.environ.get("CNB_TOKEN", "").strip()
     if not cnb_token:
         raise SystemExit("CNB_TOKEN is not set.")
-    gh_repo = os.environ.get("GITHUB_REPOSITORY", "pretenderlu/ClassicDrop").strip()
-    cnb_repo = os.environ.get("CNB_REPO", "pretenderlu/ClassicDrop").strip()
+    gh_repo = os.environ.get("GITHUB_REPOSITORY", "ZXLian/ClassicDrop").strip()
+    cnb_repo = os.environ.get("CNB_REPO", "ZXLian/ClassicDrop").strip()
     cnb_api = os.environ.get("CNB_API", "https://api.cnb.cool").strip().rstrip("/")
     gh_token = os.environ.get("GH_TOKEN", "").strip()
 

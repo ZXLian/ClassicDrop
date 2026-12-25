@@ -686,12 +686,16 @@ def scan_inputs(inputs, known, report, cancelled, *, default_kind="music", video
                     file = directory / name
                     if (file.suffix.lower() in READERS or file.suffix.lower() in VIDEO_EXTENSIONS) and file.is_file():
                         read(file)
+                    elif file.suffix.lower() == ".ncm":
+                        continue
                     elif file.suffix.lower() == ".m4p" and file.is_file():
                         errors.append(f"{file}　{tr(DRM_AUDIO_MESSAGE)}")
         elif path.suffix.lower() == ".cue":
             continue
         elif path.suffix.lower() in READERS or path.suffix.lower() in VIDEO_EXTENSIONS:
             read(path)
+        elif path.suffix.lower() == ".ncm":
+            continue
         elif path.suffix.lower() == ".m4p":
             errors.append(f"{path}　{tr(DRM_AUDIO_MESSAGE)}")
         else:

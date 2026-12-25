@@ -188,7 +188,7 @@ class OnTheIpod(unittest.TestCase):
                 window.destroy()
             gc.collect()
         self.addCleanup(cleanup)
-        ui = app.App(window, check_updates=False)
+        ui = app.App(window)
         window.geometry("960x620+28000+28000")
         ui.device = device
         queen = next(t for t in device.library.snapshot.tracks if t.artist == "Queen")

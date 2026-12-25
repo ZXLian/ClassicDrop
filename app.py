@@ -4,11 +4,8 @@ from dataclasses import replace
 from pathlib import Path
 from queue import Empty, Queue
 import shutil
-import subprocess
 import sys
-import tempfile
 from threading import Event, Lock, Thread
-import webbrowser
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
@@ -29,7 +26,6 @@ import space
 import dialogs
 from duplicates import DEFAULT_DUPLICATE_MODE, DUPLICATE_MODES, DuplicateResolutionDialog, find_duplicates
 import encoders
-import mac_update
 from import_dialog import ALL_MEDIA_TYPES, AUDIO_TYPES, ImportDialog, MEDIA_KIND_NAMES, NewPlaylist, playlist_targets
 from media_player import AudioPlayer, ChunkedPlayback, VideoPreviewDialog, format_clock
 import native_photos
@@ -52,26 +48,17 @@ from transfer import (MANUAL_BACKUP_KEEP, PartialTransfer, apply_device_covers, 
                       export_tracks, format_bytes, has_pending_recovery, library_swap_pending, prune_backups, recover_interrupted,
                       repair_missing_database, scan_device_lyrics, transfer, transfer_with_duplicates,
                       update_device_lyrics)
-from updates import PROJECT_URL, Release, check_for_updates, download_update, issue_url, plain_notes, release_history, version_key
 from version import __version__
 from video_convert import (CLASSIC_VIDEO, DEFAULT_SUBTITLE_FONT, DEFAULT_SUBTITLE_SIZE,
                            DEFAULT_VIDEO_FIT, SUBTITLE_SIZES, VIDEO_FIT_MODES, cleanup_video_cache)
 import cpuarch
-from progress import Cancelled, share as progress_share
+from progress import Cancelled
 import system
 from i18n import tr, tr_types, trc
 
 BACKUPS = system.DATA / "Backups"
 SETTINGS = BACKUPS.with_name("settings.json")
 MOD = system.MOD
-
-
-def _asset_path(*parts):
-    base = Path(getattr(sys, "_MEIPASS", BASE))
-    candidate = base.joinpath(*parts)
-    if candidate.is_file():
-        return candidate
-    return BASE.joinpath(*parts)
 
 
 def _has_library(path):
@@ -144,20 +131,17 @@ def _noun(kind):
 
 
 class App(RatingMixin):
-    def __init__(self, window, browse="all", settings=None, check_updates=False, watch_devices=False):
+    def __init__(self, window, browse="all", settings=None, watch_devices=False):
         """settings is the file that remembers the theme and browsing mode. Without it nothing is read or saved.
 
-        check_updates asks GitHub for a newer release shortly after start. watch_devices notices an iPod being
-        plugged in or pulled without the user pressing 刷新.
+        watch_devices notices an iPod being plugged in or pulled without the user pressing 刷新.
         """
         self.window = window
         self._watching = watch_devices
         self._volumes_seen = None
         self._shuffle_rebuild_ok = set()  # (root, iTunesSD digest) the user agreed to rebuild from what could be read
         self._looking_at_volumes = False
-        self.latest_update = self.update_dialog = self.feedback_dialog = self.support_dialog = None
         self.settings_dialog = None
-        self.history_stamp = 0
         self.settings = settings
         saved = {}
         if settings:
@@ -263,7 +247,6 @@ class App(RatingMixin):
         self.render()
         self._poll_after = window.after(65, self._poll)
         self._title_after = window.after(120, theme.title_bar, window)
-        self._update_after = window.after(1500, self.check_updates) if check_updates else None
         self._watch_after = window.after(2000, self._watch_devices) if watch_devices else None
         window.protocol("WM_DELETE_WINDOW", self.close)
         window.report_callback_exception = self._callback_error
@@ -364,6 +347,8 @@ class App(RatingMixin):
         self.play_button.grid(row=0, column=2, padx=px(8, 0))
         self.actions = ttk.Button(tools, text=tr("选中项操作 ▾"), command=self.action_menu)
         self.actions.grid(row=0, column=3, padx=px(6, 0))
+        self.delete_groups_button = ttk.Button(tools, text=tr("删除选中分组"), command=self.delete_groups)
+        self.delete_groups_button.grid(row=0, column=4, padx=px(0, 6))
         self.queue_bar = tk.Frame(tools, bg=theme.SURFACE)
         self.queue_bar.grid(row=0, column=0, sticky="ew")
         # When the window is narrow the 传入位置 box gives up room first, then its label goes; the buttons on
@@ -412,7 +397,7 @@ class App(RatingMixin):
         self.group_pane.grid_propagate(False)
         self.group_pane.columnconfigure(0, weight=1)
         self.group_pane.rowconfigure(0, weight=1)
-        self.groups = ttk.Treeview(self.group_pane, style="Group.Treeview", show="tree", selectmode="browse")
+        self.groups = ttk.Treeview(self.group_pane, style="Group.Treeview", show="tree", selectmode="extended")
         self.group_scroll = group_scroll = ttk.Scrollbar(self.group_pane, orient="vertical", command=self.groups.yview)
         self.groups.configure(yscrollcommand=self._on_groups_yscroll)
         self.groups.grid(row=0, column=0, sticky="nsew")
@@ -513,26 +498,6 @@ class App(RatingMixin):
         undo.bind("<Button-1>", lambda _: self._undo_ratings())
         tk.Label(statusbar, textvariable=self.status, bg=theme.BAR, fg=theme.MUTED, anchor="w",
                  padx=px(16), pady=px(6), font=(theme.FONT, 9)).pack(side="left", fill="x", expand=True)
-        links = tk.Frame(statusbar, bg=theme.BAR)
-        links.pack(side="right", padx=px(0, 14))
-        def link(text, action):
-            label = tk.Label(links, text=text, bg=theme.BAR, fg=theme.MUTED, cursor="hand2", font=(theme.FONT, 9))
-            label.bind("<Button-1>", lambda _: action())
-            label.bind("<Enter>", lambda _: label.configure(fg=theme.BLUE))
-            label.bind("<Leave>", lambda _: label.configure(fg=theme.MUTED))
-            return label
-        self.support_link = link(tr("请我喝一杯"), self.open_support)
-        self.support_link.pack(side="left", padx=px(0, 14))
-        self.github_link = link("GitHub", lambda: webbrowser.open(PROJECT_URL, new=2))
-        self.github_link.pack(side="left", padx=px(0, 14))
-        self.feedback_link = link(tr("反馈"), self.open_feedback)
-        self.feedback_link.pack(side="left", padx=px(0, 14))
-        self.version_link = link("v" + __version__, self.open_versions)
-        self.version_link.pack(side="left")
-        # Shown beside the version number while a newer release is waiting.
-        self.update_dot = tk.Label(links, text="●", bg=theme.BAR, fg=theme.ALERT, cursor="hand2", font=(theme.FONT, 7))
-        self.update_dot.bind("<Button-1>", lambda _: self.open_versions())
-        self._offer_update()
 
     def _on_nav_yscroll(self, first, last):
         """Show the sidebar's scrollbar only while the list is longer than its room."""
@@ -600,7 +565,7 @@ class App(RatingMixin):
         Thread(target=worker, daemon=True).start()
 
     def _show_error(self, title, message):
-        messagebox.showerror(title, tr("{message}\n\n如需反馈，点窗口右下角的「反馈」，报错信息会自动附上。", message=message),
+        messagebox.showerror(title, tr("{message}\n\n详细信息已记入运行日志。", message=message),
                              parent=self.window)
 
     def _fail(self, title, message, exc=None):
@@ -652,10 +617,6 @@ class App(RatingMixin):
                             self.transfer_panel.update_line(data)
                         else:
                             self._track_progress(data)
-                    elif kind == "update":
-                        self._update_checked(*data)
-                    elif kind == "history":
-                        self._history_arrived(*data)
                     elif kind == "volumes":
                         self._looking_at_volumes = False
                         self._volumes_changed(*data)
@@ -727,6 +688,13 @@ class App(RatingMixin):
             # Reordering works on the whole playlist, so it waits until the album or artist filter is cleared.
             button.configure(state="normal" if writable and (i >= 3 or selected) and (i >= 2 or self.browse == "all")
                              else "disabled")
+        # The multi-select group delete button only belongs to the album / artist views.
+        if self.browse in ("album", "artist"):
+            self.delete_groups_button.grid()
+            self.delete_groups_button.configure(
+                state="normal" if writable and self.selected_group_tracks() else "disabled")
+        else:
+            self.delete_groups_button.grid_remove()
 
     def choose_target(self, _):
         index = self.target.current()
@@ -1158,7 +1126,7 @@ class App(RatingMixin):
 
     def choose_group(self, _):
         chosen = self.groups.selection()
-        at = self.groups.index(chosen[0]) if chosen else -1
+        at = self.groups.index(chosen[-1]) if chosen else -1
         if not 0 <= at < len(self.group_keys):
             return
         group = self.group_keys[at]
@@ -1167,6 +1135,36 @@ class App(RatingMixin):
         elif group != self.group:
             self.group, self.album = group, None
             self.render()
+
+    def selected_group_keys(self) -> list[str]:
+        """当前选中的分组名（专辑视图为专辑名，歌手视图为歌手名）。"""
+        keys = []
+        for item in self.groups.selection():
+            at = self.groups.index(item)
+            if 0 <= at < len(self.group_keys):
+                key = self.group_keys[at]
+                if key is not None:  # 歌手视图的「全部歌手」虚拟项
+                    keys.append(str(key))
+        return keys
+
+    def selected_group_tracks(self) -> list:
+        """选中分组下的全部曲目（去重、可管理媒体）。"""
+        keys = self.selected_group_keys()
+        if not keys:
+            return []
+        wanted = set(keys)
+        snap = self.device.library.snapshot if self.device else None
+        if snap is None:
+            return []
+        tracks, seen = [], set()
+        for track in snap.tracks:
+            if not is_managed_media(track) or track.track_id in seen:
+                continue
+            group = track.album.strip() if self.browse == "album" else track.artist.strip()
+            if group in wanted:
+                seen.add(track.track_id)
+                tracks.append(track)
+        return tracks
 
     def choose_album(self, album):
         if album == self.album:
@@ -1366,9 +1364,11 @@ class App(RatingMixin):
         self._show_strip(albums)
         items = self.groups.get_children()
         current = self.album if by_album else self.group
-        if current in self.group_keys and items:
+        selected = self.groups.selection()
+        # Preserve a multi-selection across re-renders; a single/no selection follows the current group.
+        if len(selected) <= 1 and current in self.group_keys and items:
             chosen = items[self.group_keys.index(current)]
-            if self.groups.selection() != (chosen,):
+            if selected != (chosen,):
                 self.groups.selection_set(chosen)
                 self.groups.see(chosen)
         self._paint_visible_groups()
@@ -2068,7 +2068,7 @@ class App(RatingMixin):
         max_shown = 8
         lines = [tr("· {name}：{value}", name=name, value=reason.splitlines()[0]) for _, name, reason in failed[:max_shown]]
         if len(failed) > max_shown:
-            lines.append(tr("…其余 {value} 项原因已记入运行日志，点右下角「反馈」可查看。", value=len(failed) - max_shown))
+            lines.append(tr("…其余 {value} 项原因已记入运行日志。", value=len(failed) - max_shown))
         body = "\n".join(lines)
         if succeeded > 0:
             messagebox.showwarning(
@@ -2079,7 +2079,7 @@ class App(RatingMixin):
         else:
             messagebox.showerror(
                 tr("未能传入文件"),
-                tr("以下 {n} 个文件因源文件异常未能传入（设备未改动）：\n\n{body}\n\n如需反馈，点窗口右下角的「反馈」，报错信息会自动附上。", n=len(failed), body=body),
+                tr("以下 {n} 个文件因源文件异常未能传入（设备未改动）：\n\n{body}\n\n详细信息已记入运行日志。", n=len(failed), body=body),
                 parent=self.window,
             )
 
@@ -2274,7 +2274,7 @@ class App(RatingMixin):
         max_shown = 8
         lines = [tr("· {name}：{value}", name=name, value=reason.splitlines()[0]) for name, reason in failed[:max_shown]]
         if len(failed) > max_shown:
-            lines.append(tr("…其余 {value} 项原因已记入运行日志，点右下角「反馈」可查看。", value=len(failed) - max_shown))
+            lines.append(tr("…其余 {value} 项原因已记入运行日志。", value=len(failed) - max_shown))
         messagebox.showwarning(tr("部分内容未能备份"),
                                tr("以下 {n} 项没有备份，其余内容已复制到电脑：\n\n{body}", n=len(failed), body="\n".join(lines)),
                                parent=self.window)
@@ -2542,6 +2542,44 @@ class App(RatingMixin):
                    lambda report: transfer(dev, [], BACKUPS, report, remove_ids=ids, remove_music_only=all_music),
                    lambda _: self.load(dev.root, _guid_hex(dev), message, reload_covers=False))
 
+    def delete_groups(self):
+        """删除当前选中的一个或多个分组（专辑 / 歌手）下的全部曲目。"""
+        self._flush_ratings(self._delete_groups)
+
+    def _delete_groups(self):
+        dev = self.device
+        if self.busy or not dev or not dev.writable or self.view == "queue":
+            return
+        keys = self.selected_group_keys()
+        tracks = self.selected_group_tracks()
+        if not keys or not tracks:
+            return
+        if not all(is_music(t) for t in tracks):
+            messagebox.showinfo(tr("无法删除"), tr("选中的分组里含有视频、播客或有声书，暂不支持按分组删除。"),
+                                parent=self.window)
+            return
+        if not self._confirm_unverified_write(dev):
+            return
+        snap = dev.library.snapshot
+        ids = tuple(dict.fromkeys(t.track_id for t in tracks))
+        kind = tr("专辑") if self.browse == "album" else tr("歌手")
+        device = f"「{snap.device_name or 'iPod'}」 ({dev.root})"
+        names = "、".join(key or tr("未知") for key in keys[:5])
+        preview = "、".join(dict.fromkeys(t.title or tr("未命名") for t in tracks[:5]))
+        text = (tr("从 {device} 删除选中的 {count} 个{kind}、共 {n} 首歌曲？\n\n"
+                   "{kind}：{names}{more}\n曲目：{preview}{more2}\n\n"
+                   "会从所有歌单移除，并清理机内文件。自动备份仅含曲库索引。",
+                   device=device, count=len(keys), kind=kind, n=len(ids), names=names,
+                   more="…" if len(keys) > 5 else "", preview=preview,
+                   more2="…" if len(ids) > 5 else ""))
+        if not messagebox.askyesno(tr("从 iPod 删除{kind}", kind=kind), text,
+                                   icon="warning", default="no", parent=self.window):
+            return
+        message = tr("已删除 {count} 个{kind}，共 {n} 首歌曲。", count=len(keys), kind=kind, n=len(ids))
+        self._work(tr("正在整理曲库与媒体文件…"),
+                   lambda report: transfer(dev, [], BACKUPS, report, remove_ids=ids),
+                   lambda _: self.load(dev.root, _guid_hex(dev), message, reload_covers=False))
+
     def change_playlist(self, playlist_id=None, remove=False):
         self._flush_ratings(lambda: self._change_playlist(playlist_id, remove))
 
@@ -2790,15 +2828,17 @@ class App(RatingMixin):
         self._write_ratings(ratings, done)
 
     def group_context_click(self, event):
-        if self.busy or self.browse != "album" or self.view == "queue":
+        if self.busy or self.browse not in ("album", "artist") or self.view == "queue":
             return
         row = self.groups.identify_row(event.y)
         if not row:
             return
-        self.groups.selection_set(row)
+        # Keep an existing multi-selection intact when right-clicking one of its rows.
+        if row not in self.groups.selection():
+            self.groups.selection_set(row)
         self.choose_group(None)
         dev = self.device
-        can_cover = bool(dev and dev.writable and dev.supports_covers)
+        can_cover = bool(dev and dev.writable and dev.supports_covers and self.browse == "album")
         tracks = [item[0] for item in self.rows.values() if is_managed_media(item[0])]
         has_album_cover = any(t.artwork_id for t in tracks)
         menu = tk.Menu(self.window, tearoff=False)
@@ -2815,6 +2855,12 @@ class App(RatingMixin):
         menu.add_command(label=tr("批量在线补齐缺失封面…"),
                          state="normal" if can_cover else "disabled",
                          command=self.fetch_missing_device_covers)
+        menu.add_separator()
+        count = len(self.selected_group_tracks())
+        kind = tr("专辑") if self.browse == "album" else tr("歌手")
+        menu.add_command(label=tr("从 iPod 删除选中{kind}（{n} 首）", kind=kind, n=count),
+                         state="normal" if dev and dev.writable and count else "disabled",
+                         command=self.delete_groups)
         menu.tk_popup(event.x_root, event.y_root)
 
     def context_click(self, event):
@@ -2933,6 +2979,8 @@ class App(RatingMixin):
         menu.add_command(label=tr("补齐设备封面"), command=self.repair_covers, state=cover_state)
         menu.add_command(label=tr("在线补齐缺失封面…"), command=self.fetch_missing_device_covers, state=cover_state)
         menu.add_command(label=tr("整理机内歌词…"), command=self.organize_lyrics, state=lyrics_state)
+        menu.add_command(label=tr("批量音频整理…"), command=self.open_ncm_converter,
+                         state="disabled" if self.busy else "normal")
         menu.add_command(label=tr("合并被拆开的专辑…"), command=self.merge_split_albums, state=music_state)
         menu.add_separator()
         has_media = bool(dev and any(map(is_managed_media, dev.library.snapshot.tracks)))
@@ -2965,10 +3013,15 @@ class App(RatingMixin):
         # The defaults (theme, formats, covers, lyrics, duplicates, video) live in the 设置 window.
         menu.add_command(label=tr("设置…"), accelerator="Cmd+," if system.MAC else "Ctrl+,",
                          command=lambda: self.window.after(20, self.open_settings))
-        menu.add_command(label=tr("检查更新"), command=lambda: self.check_updates(asked=True))
         menu.add_command(label=tr("使用说明"), command=lambda: messagebox.showinfo(
-            "ClassicDrop " + __version__, dialogs.help_text(BACKUPS), parent=self.window))
+            "ClassicDrop", dialogs.help_text(BACKUPS), parent=self.window))
         menu.tk_popup(self.tools_button.winfo_rootx(), self.tools_button.winfo_rooty() + self.tools_button.winfo_height())
+
+    def open_ncm_converter(self):
+        if self.busy:
+            return
+        from ncm_dialog import NcmConverterDialog
+        NcmConverterDialog(self.window)
 
     def rebuild_shuffle(self):
         """Let an iTunesSD-only shuffle be written although part of its iTunesSD can't be read or rewritten."""
@@ -3160,246 +3213,6 @@ class App(RatingMixin):
             messagebox.showinfo(tr("Apple 编码器"), tr("Apple 编码器已启用（{version}）。", version=version), parent=self.window)
         self._work(tr("正在检查 Apple 编码器…"), checked, done)
 
-    def check_updates(self, asked=False):
-        """Look for a newer release without holding up the window. asked is True when the user chose the menu item."""
-        if asked:
-            self.status.set(tr("正在检查更新…"))
-        def worker():
-            try:
-                found = check_for_updates(__version__)
-            except Exception as exc:
-                found = exc
-            self.events.put(("update", (found, asked)))
-        Thread(target=worker, daemon=True).start()
-
-    def _update_checked(self, found, asked):
-        if isinstance(found, Exception):
-            if asked:
-                self.status.set(tr("检查更新失败：{value}", value=diagnostics.friendly_error(found)))
-            return
-        if not found:
-            if asked:
-                self.status.set(tr("当前已是最新版本 {version}。", version=__version__))
-            return
-        self.latest_update = found
-        self._offer_update()
-        self.status.set(tr("发现新版本 {version} · 点右下角的版本号查看", version=found.version))
-        if asked:
-            self.open_versions()
-
-    def _offer_update(self):
-        if self.latest_update:
-            self.update_dot.pack(side="left", padx=self.px(3, 0))
-        else:
-            self.update_dot.pack_forget()
-
-    def _can_update_now(self):
-        """Installing closes the program, so it waits for work in progress and for songs still queued."""
-        if self.busy or _disabled(self.window):
-            messagebox.showwarning(tr("无法更新"), tr("请等待当前操作完成后再更新。"), parent=self.window)
-            return False
-        if self.pending:
-            kind = _media_batch_kind(self.pending.values())
-            messagebox.showwarning(tr("无法更新"), tr("待传列表里还有 {n} {unit}{noun}，请先传入或移除后再更新。", n=len(self.pending), unit=_unit(kind, len(self.pending)), noun=_noun(kind)),
-                                   parent=self.window)
-            return False
-        return True
-
-    def open_support(self):
-        """Show the centered voluntary support dialog with the 3-tier WeChat QR code."""
-        if self.support_dialog and self.support_dialog.winfo_exists():
-            return
-        self.support_dialog = dialogs.open_support_dialog(
-            self.window, self.px,
-            qr_path=_asset_path("assets", "support_qr.png"),
-            on_close=self.close_support,
-        )
-
-    def close_support(self):
-        if self.support_dialog and self.support_dialog.winfo_exists():
-            self.support_dialog.destroy()
-        self.support_dialog = None
-
-    def open_feedback(self):
-        """Prepare the diagnostics for an Issue: environment, the last error and the recent log."""
-        if self.feedback_dialog and self.feedback_dialog.winfo_exists():
-            return
-        player = self.device.profile if self.device else None
-        model = tr("{name}（{value}）", name=player.name, value=describe(player)) if player else ""
-        text = diagnostics.report(model)
-        def show_logs():
-            diagnostics.LOGS.mkdir(parents=True, exist_ok=True)
-            system.open_folder(diagnostics.LOGS)
-        dialog, notes, _, buttons = dialogs.create_text_dialog(
-            self.window, self.px, title=tr("反馈问题"), height=20,
-            intro=tr("下面的内容会复制到剪贴板。Issue 是公开的，提交前可以在 GitHub 上删改。"),
-            link_text=tr("打开日志文件夹"), on_link=show_logs, on_close=self.close_feedback)
-        self.feedback_dialog, self.feedback_text, self.feedback_buttons = dialog, notes, buttons
-        notes.insert("end", text)
-        notes.configure(state="disabled")
-        def copy_and_open():
-            self.window.clipboard_clear()
-            self.window.clipboard_append(text)
-            webbrowser.open(issue_url(model), new=2)
-            self.close_feedback()
-        ttk.Button(buttons, text=tr("关闭"), command=self.close_feedback).pack(side="left")
-        ttk.Button(buttons, text=tr("复制并打开 GitHub"), style="Accent.TButton",
-                   command=copy_and_open).pack(side="left", padx=self.px(8, 0))
-        dialogs.center_dialog(self.window, dialog)
-
-    def close_feedback(self):
-        if self.feedback_dialog and self.feedback_dialog.winfo_exists():
-            self.feedback_dialog.destroy()
-        self.feedback_dialog = None
-
-    def open_versions(self):
-        """Show what each release changed, and offer the newer one when there is one."""
-        if self.update_dialog and self.update_dialog.winfo_exists():
-            return
-        px = self.px
-        dialog, notes, state_label, buttons = dialogs.create_text_dialog(
-            self.window, px, title=tr("版本与更新"), height=17, heading="ClassicDrop " + __version__,
-            link_text=tr("在 GitHub 上查看全部版本"),
-            on_link=lambda: webbrowser.open(PROJECT_URL + "/releases", new=2),
-            on_close=self.close_versions)
-        self.update_dialog, self.version_notes, self.version_state, self.version_buttons = (
-            dialog, notes, state_label, buttons)
-        notes.tag_configure("version", font=(theme.FONT, 11, "bold"), spacing1=px(9))
-        notes.tag_configure("date", foreground=theme.MUTED, font=(theme.FONT, 9))
-        notes.tag_configure("new", foreground=theme.ALERT, font=(theme.FONT, 9, "bold"))
-        notes.tag_configure("quiet", foreground=theme.MUTED)
-        self._show_versions((), tr("正在读取更新记录…"), checked=False)
-        dialogs.center_dialog(self.window, dialog)
-        self.history_stamp += 1
-        stamp = self.history_stamp
-        def worker():
-            try:
-                found = release_history(__version__)
-            except Exception as exc:
-                found = exc
-            self.events.put(("history", (stamp, found)))
-        Thread(target=worker, daemon=True).start()
-
-    def close_versions(self):
-        if self.update_dialog and self.update_dialog.winfo_exists():
-            self.update_dialog.destroy()
-        self.update_dialog = None
-
-    def _history_arrived(self, stamp, found):
-        if stamp != self.history_stamp or not (self.update_dialog and self.update_dialog.winfo_exists()):
-            return
-        if isinstance(found, Exception):
-            self._show_versions((), tr("无法读取更新记录：{value}", value=diagnostics.friendly_error(found)), checked=False)
-            return
-        releases, update = found
-        if update:
-            self.latest_update = update
-            self._offer_update()
-        self._show_versions(releases, "" if releases else tr("还没有发布记录。"), checked=True)
-
-    def _show_versions(self, releases, remark, *, checked):
-        """Fill the open dialog. checked is True once GitHub has answered."""
-        info = self.latest_update
-        listed = list(releases)
-        if info and all(version_key(r.version) != version_key(info.version) for r in listed):
-            # Known from the check at start, even when the full list cannot be read now.
-            listed.insert(0, Release(info.version, info.url, "", plain_notes(info.notes)))
-        notes = self.version_notes
-        font = tkfont.Font(font=notes["font"])
-        room = (int(notes["width"]) - 1) * font.measure("0")  # the box is that many digits wide
-        notes.configure(state="normal")
-        notes.delete("1.0", "end")
-        for release in listed:
-            notes.insert("end", release.version, "version")
-            if release.published:
-                notes.insert("end", "   " + release.published, "date")
-            if info and version_key(release.version) == version_key(info.version):
-                notes.insert("end", tr("   新版本"), "new")
-            elif version_key(release.version) == version_key(__version__):
-                notes.insert("end", tr("   当前版本"), "date")
-            notes.insert("end", "\n" + theme.wrap_lines(release.notes or tr("（没有更新说明）"), font.measure, room) + "\n")
-        if remark:
-            notes.insert("end", ("\n" if listed else "") + remark, "quiet")
-        notes.configure(state="disabled")
-        self.version_state.configure(text=tr("发现新版本 {version}", version=info.version) if info else tr("已是最新版本") if checked else "",
-                                     fg=theme.ALERT if info else theme.MUTED)
-        for button in self.version_buttons.winfo_children():
-            button.destroy()
-        ttk.Button(self.version_buttons, text=tr("关闭"), command=self.close_versions).pack(side="left")
-        if info:
-            def accept():
-                self.close_versions()
-                if info.download_url:
-                    self.download_update()
-                else:
-                    webbrowser.open(info.url, new=2)
-            ttk.Button(self.version_buttons, text=tr("下载并安装 {version}", version=info.version) if info.download_url else (tr("打开下载页") if system.MAC else tr("打开发布页")),
-                       style="Accent.TButton", command=accept).pack(side="left", padx=self.px(8, 0))
-
-    def download_update(self):
-        info = self.latest_update
-        if not info or not self._can_update_now():
-            return
-        destination = Path(tempfile.gettempdir()) / "ClassicDrop" / "updates" / info.installer_name
-        def work(report):
-            shown = [-1]
-            def progress(done, total):
-                share = done * 100 // total if total else 0
-                if share != shown[0]:
-                    shown[0] = share
-                    report(progress_share(tr("正在下载更新 {value:.1f} MB · {share}%", value=done / 2**20, share=share) if total
-                                          else tr("正在下载更新 {value:.1f} MB", value=done / 2**20), done, total))
-            try:
-                package = download_update(info, destination, progress)
-                if system.MAC:
-                    return mac_update.prepare(package, info.version, report)
-                return package
-            except Exception as exc:
-                return exc
-        self._work(tr("正在下载更新 {version}…", version=info.version), work, self._install_update)
-
-    def _install_update(self, installer):
-        # The user can still click stars during the download. Neither installer may start before
-        # the final write succeeds; launching first could terminate us with a write in progress.
-        if not isinstance(installer, Exception) and not (system.MAC and installer[0] == "manual"):
-            self._flush_ratings(lambda: self._launch_update(installer))
-        else:
-            self._launch_update(installer)
-
-    def _launch_update(self, installer):
-        info = self.latest_update
-        if system.MAC and not isinstance(installer, Exception):
-            if installer[0] == "manual":
-                subprocess.Popen(["open", str(installer[1])])
-                self.status.set(tr("已打开更新包。请把新版 ClassicDrop 拖到「应用程序」文件夹替换旧版。"))
-                return
-            try:
-                mac_update.launch_swap(installer[1], installer[2], system.LOGS / "update.log")
-            except OSError as exc:
-                installer = exc
-            else:
-                self.close()  # the helper swaps once we exit
-                return
-        if not isinstance(installer, Exception):
-            self.status.set(tr("更新包校验完成，正在安装…"))
-            try:
-                # The installer closes this program, replaces its files and starts the new version.
-                subprocess.Popen([str(installer), "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"], cwd=installer.parent)
-            except OSError as exc:
-                installer = exc
-            else:
-                self.window.destroy()
-                return
-        diagnostics.remember(str(installer) or type(installer).__name__, installer)
-        shown = diagnostics.friendly_error(installer)
-        self.status.set(tr("自动更新失败：{shown}", shown=shown))
-        choice = messagebox.askyesnocancel(
-            tr("自动更新失败"), tr("{shown}\n\n选择「是」重试下载，选择「否」打开发布页手动下载。", shown=shown), parent=self.window)
-        if choice:
-            self.download_update()
-        elif choice is False and info:
-            webbrowser.open(info.url, new=2)
-
     def _space_play(self, _=None):
         self.play_selected()
         return "break"
@@ -3572,7 +3385,7 @@ class App(RatingMixin):
     def _on_window_destroy(self, event):
         if event.widget is self.window:
             self._watching = False
-            for timer in (self._poll_after, self._watch_after, self._title_after, self._update_after):
+            for timer in (self._poll_after, self._watch_after, self._title_after):
                 if timer is not None:
                     self.window.after_cancel(timer)
             if getattr(self, "_search_trace", None):
@@ -3604,7 +3417,7 @@ def main():
     diagnostics.setup()
     diagnostics.log.info("ClassicDrop %s 启动 · %s · 架构 %s", __version__, system.os_label(), cpuarch.describe())
     window = theme.create_root_window()
-    app = App(window, browse="album", settings=SETTINGS, check_updates=True, watch_devices=True)
+    app = App(window, browse="album", settings=SETTINGS, watch_devices=True)
     if system.MAC:
         window.createcommand("tk::mac::Quit", app.close)
     paths = [Path(value) for value in sys.argv[1:]]

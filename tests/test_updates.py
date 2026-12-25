@@ -23,7 +23,7 @@ def release(tag, digest=DIGEST, size=10, name="ClassicDropSetup-v9.9.9.exe", **e
              "url": "https://api.example.invalid/asset/1"}
     if digest is not None:
         asset["digest"] = "sha256:" + digest
-    return {"tag_name": tag, "html_url": "https://github.com/pretenderlu/ClassicDrop/releases/" + tag,
+    return {"tag_name": tag, "html_url": "https://github.com/ZXLian/ClassicDrop/releases/" + tag,
             "assets": [{"name": "ClassicDrop-Windows-x64.zip"}, asset], "prerelease": False, "draft": False,
             "body": "- 修复若干问题", **extra}
 
@@ -41,7 +41,7 @@ class Reply(io.BytesIO):
 def cnb_release(tag, digest=DIGEST, size=10, name="ClassicDropSetup-v9.9.9.exe", **extra):
     asset = {
         "name": name,
-        "path": f"/pretenderlu/ClassicDrop/-/releases/download/{tag}/{name}",
+        "path": f"/ZXLian/ClassicDrop/-/releases/download/{tag}/{name}",
         "size_in_byte": size,
         "hash_algo": "sha256",
     }
@@ -54,7 +54,7 @@ def cnb_release(tag, digest=DIGEST, size=10, name="ClassicDropSetup-v9.9.9.exe",
         "published_at": "2026-12-01T08:00:00Z",
         "is_prerelease": False,
         "is_draft": False,
-        "assets": [{"name": "ClassicDrop-Windows-x64.zip", "path": "/pretenderlu/ClassicDrop/-/releases/download/x/z.zip"}, asset],
+        "assets": [{"name": "ClassicDrop-Windows-x64.zip", "path": "/ZXLian/ClassicDrop/-/releases/download/x/z.zip"}, asset],
         **extra,
     }
 
@@ -78,7 +78,7 @@ class CheckTests(unittest.TestCase):
         with latest(release("v9.9.9")) as opened:
             info = check_for_updates("1.5.1")
         request = opened.call_args.args[0]
-        self.assertEqual(request.full_url, "https://api.github.com/repos/pretenderlu/ClassicDrop/releases/latest")
+        self.assertEqual(request.full_url, "https://api.github.com/repos/ZXLian/ClassicDrop/releases/latest")
         self.assertEqual(request.get_header("User-agent"), f"ClassicDrop/{__version__}")
         import ssl
         self.assertIsInstance(opened.call_args.kwargs.get("context"), ssl.SSLContext)
@@ -93,7 +93,7 @@ class CheckTests(unittest.TestCase):
                               "- 修复若干问题"))
             self.assertEqual(info.alternate_url, "https://api.example.invalid/asset/1")
             self.assertEqual(info.mirror_url,
-                             "https://cnb.cool/pretenderlu/ClassicDrop/-/releases/download/v9.9.9/ClassicDropSetup-v9.9.9.exe")
+                             "https://cnb.cool/ZXLian/ClassicDrop/-/releases/download/v9.9.9/ClassicDropSetup-v9.9.9.exe")
 
     def test_release_that_cannot_be_verified_only_offers_its_page(self):
         for payload in (release("v9.9.9", digest=None), release("v9.9.9", digest="12"),
@@ -140,7 +140,7 @@ class CheckTests(unittest.TestCase):
                 Reply(corrupt), Reply(json.dumps(mirror).encode())
             ]) as opened:
                 info = check_for_updates("1.5.1")
-            self.assertEqual(info.url, "https://cnb.cool/pretenderlu/ClassicDrop/-/releases/tag/v9.9.9")
+            self.assertEqual(info.url, "https://cnb.cool/ZXLian/ClassicDrop/-/releases/tag/v9.9.9")
             self.assertEqual(opened.call_count, 2)
 
     def test_missing_notes_are_empty(self):
@@ -153,7 +153,7 @@ class CheckTests(unittest.TestCase):
         payload = cnb_release("v9.9.9")
         payload["assets"].append({
             "name": "ClassicDrop-macOS-arm64-v9.9.9.dmg",
-            "path": "/pretenderlu/ClassicDrop/-/releases/download/v9.9.9/ClassicDrop-macOS-arm64-v9.9.9.dmg",
+            "path": "/ZXLian/ClassicDrop/-/releases/download/v9.9.9/ClassicDrop-macOS-arm64-v9.9.9.dmg",
             "size_in_byte": 20,
             "hash_algo": "sha256",
             "hash_value": DIGEST,
@@ -163,15 +163,15 @@ class CheckTests(unittest.TestCase):
                 patch.object(updates, "mac_arch", return_value="arm64"):
             info = check_for_updates("1.5.1")
         self.assertEqual([c.args[0].full_url for c in opened.call_args_list], [
-            "https://api.github.com/repos/pretenderlu/ClassicDrop/releases/latest",
-            "https://cnb.cool/pretenderlu/ClassicDrop/-/releases/latest",
+            "https://api.github.com/repos/ZXLian/ClassicDrop/releases/latest",
+            "https://cnb.cool/ZXLian/ClassicDrop/-/releases/latest",
         ])
         self.assertEqual(opened.call_args_list[1].args[0].get_header("Accept"), updates.CNB_WEB_ACCEPT)
-        self.assertEqual(info.url, "https://cnb.cool/pretenderlu/ClassicDrop/-/releases/tag/v9.9.9")
+        self.assertEqual(info.url, "https://cnb.cool/ZXLian/ClassicDrop/-/releases/tag/v9.9.9")
         expected_name = "ClassicDrop-macOS-arm64-v9.9.9.dmg" if system.MAC else "ClassicDropSetup-v9.9.9.exe"
         self.assertEqual(info.installer_name, expected_name)
-        self.assertEqual(info.download_url, f"https://cnb.cool/pretenderlu/ClassicDrop/-/releases/download/v9.9.9/{expected_name}")
-        self.assertEqual(info.mirror_url, f"https://github.com/pretenderlu/ClassicDrop/releases/download/v9.9.9/{expected_name}")
+        self.assertEqual(info.download_url, f"https://cnb.cool/ZXLian/ClassicDrop/-/releases/download/v9.9.9/{expected_name}")
+        self.assertEqual(info.mirror_url, f"https://github.com/ZXLian/ClassicDrop/releases/download/v9.9.9/{expected_name}")
         self.assertEqual(info.sha256, DIGEST)
 
         # Bad/missing digest or spoofed path on CNB still refuses automatic download and only offers the page.
@@ -199,7 +199,7 @@ class HistoryTests(unittest.TestCase):
         with latest(payload) as opened:
             releases, update = release_history("1.5.1")
         self.assertEqual(opened.call_args.args[0].full_url,
-                         "https://api.github.com/repos/pretenderlu/ClassicDrop/releases?per_page=30")
+                         "https://api.github.com/repos/ZXLian/ClassicDrop/releases?per_page=30")
         self.assertEqual([(r.version, r.published, r.notes) for r in releases],
                          [("v9.9.9", "2026-12-01", "· 修复若干问题"), ("v1.5.1", "2026-11-22", "下载\n\n· a.exe：见 Issues。")])
         self.assertTrue(all(r.url.startswith("https://github.com/") for r in releases))
@@ -233,8 +233,8 @@ class HistoryTests(unittest.TestCase):
         with patch.object(updates, "urlopen", side_effect=replies) as opened:
             releases, update = release_history("1.5.1")
         self.assertEqual([c.args[0].full_url for c in opened.call_args_list], [
-            "https://api.github.com/repos/pretenderlu/ClassicDrop/releases?per_page=30",
-            "https://cnb.cool/pretenderlu/ClassicDrop/-/releases",
+            "https://api.github.com/repos/ZXLian/ClassicDrop/releases?per_page=30",
+            "https://cnb.cool/ZXLian/ClassicDrop/-/releases",
         ])
         self.assertEqual([(r.version, r.published) for r in releases], [("v9.9.9", "2026-12-01"), ("v1.5.1", "2026-11-22")])
         self.assertTrue(all(r.url.startswith("https://cnb.cool/") for r in releases))
@@ -363,7 +363,7 @@ class DownloadTests(unittest.TestCase):
         mirrored = UpdateInfo(
             "v9.9.9", "https://github.com/x", "https://dl.invalid/setup.exe", "setup.exe",
             len(self.content), hashlib.sha256(self.content).hexdigest(), "https://api.invalid/asset",
-            mirror_url="https://cnb.cool/pretenderlu/ClassicDrop/-/releases/download/v9.9.9/setup.exe",
+            mirror_url="https://cnb.cool/ZXLian/ClassicDrop/-/releases/download/v9.9.9/setup.exe",
         )
         # Primary fails once -> immediately falls back to CNB mirror and succeeds with SHA-256 check.
         result, opened, _ = self.run_download([URLError("reset"), Reply(self.content)], mirrored)
@@ -387,7 +387,7 @@ class DownloadTests(unittest.TestCase):
 
     def test_forbidden_download_switches_addresses_but_bad_hash_stops(self):
         from dataclasses import replace
-        mirror_url = "https://cnb.cool/pretenderlu/ClassicDrop/-/releases/download/v9.9.9/setup.exe"
+        mirror_url = "https://cnb.cool/ZXLian/ClassicDrop/-/releases/download/v9.9.9/setup.exe"
         info = replace(self.info, mirror_url=mirror_url)
         forbidden = HTTPError(info.download_url, 403, "Forbidden", {}, None)
         result, opened, _ = self.run_download([forbidden, Reply(self.content)], info)

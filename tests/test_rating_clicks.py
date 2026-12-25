@@ -48,9 +48,6 @@ class RatingClickTests(unittest.TestCase):
         patcher = patch.object(app, "BACKUPS", self.site / "backups")
         patcher.start()
         self.addCleanup(patcher.stop)
-        patcher = patch.object(app, "check_for_updates", return_value=None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         self.root = self.site / "ipod"
         device = mock_device(self.root)
         transfer(device, FILES, self.site / "backups")
@@ -264,29 +261,6 @@ class RatingClickTests(unittest.TestCase):
             closed.assert_called_once()
             writes.assert_called_once()
         self.assertEqual(Device.open(self.root).library.snapshot.tracks[0].rating, 60)
-
-    def test_windows_update_waits_for_stars_before_starting_installer(self):
-        ui = self.ui
-        ui.latest_update = SimpleNamespace(version="v9", installer_name="test.exe")
-        target = self.site / "test.exe"
-        with patch.object(app.system, "MAC", False), patch.object(app, "download_update", return_value=target), \
-                patch.object(app, "subprocess") as proc, patch.object(self.window, "destroy") as closed:
-            with patch.object(ui, "_commit_ratings", side_effect=OSError("write failed")), \
-                    patch.object(ui, "_show_error") as prompt:
-                ui.download_update()
-                self.click("0", 2)  # still editable while downloading
-                self.settle(lambda: prompt.called)
-            closed.assert_not_called()
-            proc.Popen.assert_not_called()
-            self.assertEqual(ui.pending_ratings, {self.ids[0]: 40})
-            ui._install_update(target)
-            self.assertTrue(ui.busy)
-            self.click("1", 4)  # the last click while flushing also has to reach the device
-            proc.Popen.assert_not_called()
-            self.settle(lambda: closed.called)
-            proc.Popen.assert_called_once()
-            closed.assert_called_once()
-        self.assertEqual([t.rating for t in Device.open(self.root).library.snapshot.tracks], [40, 80, 0])
 
     def test_the_light_reload_never_re_reads_covers(self):
         with patch.object(app, "device_covers") as covers:

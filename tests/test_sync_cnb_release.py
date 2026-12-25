@@ -12,8 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools import sync_cnb_release as sync
 
 
-GH = "pretenderlu/ClassicDrop"
-CNB = "pretenderlu/ClassicDrop"
+GH = "ZXLian/ClassicDrop"
+CNB = "ZXLian/ClassicDrop"
 TAG = "v1.0.0"
 FILE = "ClassicDropSetup-v1.0.0.exe"
 ORIGINAL = b"correct"

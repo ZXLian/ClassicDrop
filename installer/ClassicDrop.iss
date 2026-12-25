@@ -15,8 +15,8 @@
   #define MyAppNumericVersion MyAppVersion
 #endif
 #define MyAppName "ClassicDrop"
-#define MyAppPublisher "pretenderlu"
-#define MyAppURL "https://github.com/pretenderlu/ClassicDrop"
+#define MyAppPublisher "ZXLian"
+#define MyAppURL "https://github.com/ZXLian/ClassicDrop"
 
 [Setup]
 AppId={{CA5BFAD3-452D-4355-A542-394534B8F732}

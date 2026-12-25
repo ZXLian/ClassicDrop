@@ -19,7 +19,7 @@ import system
 import i18n
 from i18n import tr
 
-REPOSITORY = "pretenderlu/ClassicDrop"
+REPOSITORY = "ZXLian/ClassicDrop"
 PROJECT_URL = "https://github.com/" + REPOSITORY
 MIRROR_HOST = "https://cnb.cool"
 MIRROR_RELEASES_URL = f"{MIRROR_HOST}/{REPOSITORY}/-/releases"

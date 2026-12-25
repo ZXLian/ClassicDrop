@@ -19,6 +19,8 @@ import diagnostics
 from library import editable_playlist, validate_playlist_name
 from lyrics import (DEFAULT_LYRICS_MODE, LYRICS_FILETYPES, LYRICS_MODES, has_timestamps,
                     read_lyrics_file)
+import ncm
+from progress import Cancelled
 from media_player import (AudioPlayer, ChunkedPlayback, VideoFrameStreamer, VideoPreviewDialog,
                           decode_audio_wav, format_clock, format_size)
 from music_import import (COMMON_GENRES, COMMON_GENRES_EN, Cover, FIELDS, cover_size, parse_track_text, scan_inputs,
@@ -39,9 +41,10 @@ MODE_NAMES = {"copy": "保留原格式", "alac": "Apple Lossless（ALAC）", "al
               "alac-cd": "ALAC 16 位 / 44.1 kHz（CD 品质）", "aac": "AAC-LC（有损）",
               "video-fit": "转为 iPod 视频（M4V）", "video-copy": "保留原视频（M4V）"}
 MEDIA_KIND_NAMES = {"music": "音乐", "audiobook": "有声书", "podcast": "播客", **VIDEO_KINDS}
-AUDIO_TYPES = [("音频与 CUE", " ".join("*" + suffix for suffix in (*READERS, ".cue")))]
+AUDIO_TYPES = [("音频与 CUE", " ".join("*" + suffix for suffix in (*READERS, ".ncm", ".cue")))]
 VIDEO_TYPES = [("视频文件", " ".join("*" + suffix for suffix in sorted(VIDEO_EXTENSIONS)))]
-ALL_MEDIA_TYPES = [("音频、视频与 CUE", " ".join("*" + suffix for suffix in (*READERS, ".cue", *sorted(VIDEO_EXTENSIONS)))),
+ALL_MEDIA_TYPES = [("音频、视频与 CUE",
+                    " ".join("*" + suffix for suffix in (*READERS, ".ncm", ".cue", *sorted(VIDEO_EXTENSIONS)))),
                    *AUDIO_TYPES, *VIDEO_TYPES]
 
 
@@ -541,10 +544,18 @@ class ImportDialog(tk.Toplevel):
         messages, cancelled = self.messages, self.cancelled
         default_kind = "music" if (self.default_kind == "podcast" and not self.allow_podcasts) else self.default_kind
         allow_video, video_profile = self.allow_video, self.video_profile
+        def progress(text):
+            messages.put(("progress", text))
+
         def worker():
             try:
-                result = scan_inputs(paths, known, lambda s: messages.put(("progress", s)), cancelled.is_set,
-                                     default_kind=default_kind, video_profile=video_profile, allow_video=allow_video)
+                prepared, ncm_errors = ncm.prepare_import(paths, progress, cancelled.is_set)
+                songs, errors = scan_inputs(prepared, known, progress, cancelled.is_set,
+                                            default_kind=default_kind, video_profile=video_profile,
+                                            allow_video=allow_video)
+                result = songs, [*ncm_errors, *errors]
+            except Cancelled:
+                result = [], []
             except Exception as exc:
                 diagnostics.log.warning("扫描待导入文件失败：%s", exc)
                 result = [], [diagnostics.friendly_error(exc)]
